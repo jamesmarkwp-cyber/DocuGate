@@ -1,0 +1,5 @@
+cryptography
+reportlab
+pypdf
+PySide6
+pytest

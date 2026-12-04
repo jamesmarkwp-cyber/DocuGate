@@ -1,0 +1,100 @@
+"""Database schema, transactions and the tamper-evident audit trail."""
+import hashlib
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, full_name TEXT,
+  role TEXT NOT NULL, pw_hash TEXT NOT NULL, salt TEXT NOT NULL,
+  failed INTEGER NOT NULL DEFAULT 0, locked INTEGER NOT NULL DEFAULT 0,
+  active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS products(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, code TEXT UNIQUE NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS documents(
+  id INTEGER PRIMARY KEY, doc_type TEXT NOT NULL, doc_code TEXT UNIQUE NOT NULL,
+  product_id INTEGER NOT NULL REFERENCES products(id), stage TEXT);
+CREATE TABLE IF NOT EXISTS versions(
+  id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES documents(id),
+  version INTEGER NOT NULL, cc_no TEXT NOT NULL, file_path TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'Draft', uploaded_by TEXT NOT NULL,
+  approved_by TEXT, approved_at TEXT, effective_date TEXT, obsoleted_at TEXT,
+  UNIQUE(document_id, version));
+CREATE TABLE IF NOT EXISTS batches(
+  id INTEGER PRIMARY KEY, batch_no TEXT UNIQUE NOT NULL, status TEXT NOT NULL,
+  product_id INTEGER, void_reason TEXT);
+CREATE TABLE IF NOT EXISTS issues(
+  id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES versions(id),
+  sets_requested INTEGER NOT NULL, requested_by TEXT NOT NULL, requested_at TEXT NOT NULL,
+  batch_id INTEGER REFERENCES batches(id), status TEXT NOT NULL DEFAULT 'Requested',
+  approved_by TEXT, approved_at TEXT, reject_reason TEXT);
+CREATE TABLE IF NOT EXISTS sets(
+  id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id),
+  set_no TEXT UNIQUE NOT NULL, printed_at TEXT, status TEXT NOT NULL DEFAULT 'Issued',
+  batch_no TEXT, returned_at TEXT, received_by TEXT);
+CREATE TABLE IF NOT EXISTS reprints(
+  id INTEGER PRIMARY KEY, set_id INTEGER NOT NULL REFERENCES sets(id), requested_by TEXT NOT NULL,
+  requested_at TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Requested',
+  approved_by TEXT, approved_at TEXT, printed_at TEXT, copy_no INTEGER, reject_reason TEXT);
+CREATE TABLE IF NOT EXISTS counters(
+  name TEXT PRIMARY KEY, period TEXT NOT NULL, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY, ts TEXT NOT NULL, user TEXT NOT NULL, action TEXT NOT NULL,
+  entity TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
+  BEGIN SELECT RAISE(ABORT, 'audit trail is read-only'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+  BEGIN SELECT RAISE(ABORT, 'audit trail is read-only'); END;
+"""
+
+
+def now():
+    """Single clock for the whole app (tests replace this)."""
+    return datetime.now()
+
+
+def connect(path):
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+@contextmanager
+def tx(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def _digest(prev, ts, user, action, entity, detail):
+    return hashlib.sha256("|".join([prev, ts, user, action, entity, detail]).encode()).hexdigest()
+
+
+def audit(conn, user, action, entity="", detail=""):
+    """Append one audit record. Call inside a transaction."""
+    ts = now().strftime("%Y-%m-%d %H:%M:%S")
+    row = conn.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
+    prev = row["hash"] if row else "GENESIS"
+    conn.execute(
+        "INSERT INTO audit(ts,user,action,entity,detail,prev_hash,hash) VALUES(?,?,?,?,?,?,?)",
+        (ts, user, action, entity, detail, prev, _digest(prev, ts, user, action, entity, detail)))
+
+
+def verify_audit(conn):
+    """Return (True, None) if the chain is intact, else (False, id of first bad record)."""
+    prev = "GENESIS"
+    for r in conn.execute("SELECT * FROM audit ORDER BY id"):
+        if r["prev_hash"] != prev or r["hash"] != _digest(
+                prev, r["ts"], r["user"], r["action"], r["entity"], r["detail"]):
+            return False, r["id"]
+        prev = r["hash"]
+    return True, None
