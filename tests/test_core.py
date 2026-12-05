@@ -313,3 +313,124 @@ def test_reprint_blocked_for_obsolete_returned_or_wrong_role(env):
     wf.make_effective(env.qa1, nv, env.clock.d.date(), confirm=True)
     with pytest.raises(ValueError, match="no longer effective"):
         wf.request_reprint(env.qc1, n2)
+
+
+# ---------------------------------------------------------------- phase 3
+def test_contingency_master_prints_at_effective_time(env):
+    heads = []
+    pf = lambda n, h, p: heads.append((n, h)) or True
+    vid = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    wf.approve_version(env.qa1, vid)
+    info = wf.make_effective(env.qa1, vid, env.clock.d.date(), print_fn=pf)
+    assert info["contingency"] == "printed"
+    assert heads[0][0] == "CM-QC-FRM-118" and "CONTINGENCY MASTER" in heads[0][1] and "v01" in heads[0][1]
+    assert env.conn.execute("SELECT ok FROM contingency_prints").fetchone()["ok"] == 1
+
+
+def test_contingency_master_failure_can_be_reprinted_and_scheduled_prints_on_activation(env):
+    vid = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    wf.approve_version(env.qa1, vid)
+    assert wf.make_effective(env.qa1, vid, env.clock.d.date(), print_fn=lambda *a: False)["contingency"] == "failed"
+    assert wf.print_contingency(env.qa1, vid, ok_print) == "printed"
+    with pytest.raises(PermissionError):
+        wf.print_contingency(env.qc1, vid, ok_print)
+    v2 = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-2", env.master)
+    wf.approve_version(env.qa1, v2)
+    day = dt.date(2026, 12, 10)
+    assert wf.make_effective(env.qa1, v2, day, confirm=True, print_fn=ok_print)["contingency"] == "after activation"
+    seen = []
+    assert wf.apply_scheduled(env.qa1, day, print_fn=lambda n, h, p: seen.append(h) or True) == 1
+    assert "v02" in seen[0]
+    with pytest.raises(ValueError):
+        wf.print_contingency(env.qa1, vid, ok_print)  # v1 is obsolete now
+
+
+def used_set_env(env):
+    v, no = issued_set(env)
+    env.conn.execute("INSERT INTO batches(batch_no,status) VALUES('B-MET-26-0001','Issued')")
+    return v, no
+
+
+def test_return_rules_by_edition(env):
+    v, no = used_set_env(env)
+    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001")  # Base: no reason needed, nothing stored
+    assert env.conn.execute("SELECT usage_reason FROM sets WHERE set_no=?", (no,)).fetchone()[0] is None
+    for _ in range(2):
+        wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v, 1)["issue_id"], ok_print)
+    s2, s3 = "0002/26", "0003/26"
+    with pytest.raises(ValueError, match="Usage reason is required"):
+        wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", edition="Pro")
+    with pytest.raises(ValueError, match="incident number is required for Retest"):
+        wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", usage_reason="Retest", edition="Pro")
+    wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", usage_reason="Retest", incident_no="INC-1", edition="Pro")
+    with pytest.raises(ValueError, match="deviation number is required"):
+        wf.return_set(env.qa1, s3, "Lost or damaged", edition="Pro")
+    wf.return_set(env.qa1, s3, "Lost or damaged", edition="Base")  # Base: not needed
+    row = env.conn.execute("SELECT usage_reason, incident_no FROM sets WHERE set_no=?", (s2,)).fetchone()
+    assert (row["usage_reason"], row["incident_no"]) == ("Retest", "INC-1")
+
+
+def test_second_original_for_same_batch_and_document_is_refused(env):
+    v, no = used_set_env(env)
+    wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v, 1)["issue_id"], ok_print)
+    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+    with pytest.raises(ValueError, match="already has an Original"):
+        wf.return_set(env.qa1, "0002/26", "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+    # a different document for the same batch may have its own Original
+    v2 = effective(env, env.qc1, "QC format", "QC-FRM-200", "CC-7")
+    wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v2, 1)["issue_id"], ok_print)
+    wf.return_set(env.qa1, "0003/26", "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+
+
+def test_batch_usage_flags_multiple_sets(env):
+    v, no = used_set_env(env)
+    wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v, 1)["issue_id"], ok_print)
+    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+    assert wf.batch_usage(env.conn)[0]["review"] is False
+    wf.return_set(env.qa1, "0002/26", "Partly used", "B-MET-26-0001", usage_reason="OOS investigation",
+                  incident_no="INC-9", edition="Pro")
+    b = wf.batch_usage(env.conn)[0]
+    assert b["review"] and b["sets"] == 2 and "INC-9" in b["incidents"] and "OOS investigation" in b["reasons"]
+
+
+def test_retrieval_destruction_and_reconciliation(env):
+    v1 = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-1")
+    wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v1, 3)["issue_id"], ok_print)
+    v2 = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-2", env.master)
+    wf.approve_version(env.qa1, v2)
+    with pytest.raises(ValueError, match="obsolete version"):
+        wf.retrieve_set(env.qa1, "0001/26")  # v1 still effective
+    wf.make_effective(env.qa1, v2, env.clock.d.date(), confirm=True)
+    env.clock.d = dt.datetime(2026, 12, 8, 9, 0)
+    age = {r["set_no"]: r for r in wf.pending_ageing(env.conn)}
+    assert age["0001/26"]["days"] == 5 and age["0001/26"]["version_status"] == "Obsolete"
+    wf.retrieve_set(env.qa1, "0001/26")
+    wf.retrieve_set(env.qa1, "0002/26")
+    row = wf.reconciliation(env.conn)[0]
+    assert (row["issued"], row["awaiting"], row["pending"], row["closed"]) == (3, 2, 1, False)
+    with pytest.raises(PermissionError, match="not part of this edition"):
+        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", "W. Witness", edition="Base")
+    with pytest.raises(PermissionError, match="different person"):
+        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", "QA1", edition="Pro")
+    with pytest.raises(ValueError, match="witness is required"):
+        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", " ", edition="Pro")
+    with pytest.raises(ValueError, match="cannot be destroyed"):
+        wf.record_destruction(env.qa1, ["0003/26"], "Shredding", "W. Witness", edition="Pro")  # still out
+    wf.record_destruction(env.qa1, ["0001/26", "0002/26"], "Shredding", "W. Witness", edition="Pro")
+    wf.retrieve_set(env.qa1, "0003/26")
+    wf.record_destruction(env.qa1, ["0003/26"], "Incineration", "W. Witness", edition="MaxPro")
+    row = wf.reconciliation(env.conn)[0]
+    assert (row["destroyed"], row["pending"], row["awaiting"], row["closed"]) == (3, 0, 0, True)
+    assert db.verify_audit(env.conn)[0]
+
+
+def test_old_database_is_upgraded(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "old.db")
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE sets(id INTEGER PRIMARY KEY, issue_id INTEGER, set_no TEXT UNIQUE, printed_at TEXT, "
+              "status TEXT, batch_no TEXT, returned_at TEXT, received_by TEXT)")
+    c.commit(); c.close()
+    conn = db.connect(path)
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(sets)")}
+    assert {"usage_reason", "incident_no", "deviation_no", "witness"} <= cols

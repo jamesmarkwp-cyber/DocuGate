@@ -159,3 +159,45 @@ def test_reprint_reason_optional_in_base(app_env):
     assert "optional" in rp.reason.placeholderText()
     rp.request()  # no reason: allowed in Base
     assert not e.fake.errors and rp.table.rowCount() == 1
+
+
+def test_retrieval_and_destruction_screens_in_pro_and_hidden_in_base(app_env):
+    e, w = app_env, app_env.win
+    w.lic = {"state": "active", "writable": True, "edition": "Pro", "days_left": 300, "banner": False}
+    tab = lambda cls: next(t for t in w.tab_objs if isinstance(t, cls))
+    wf.add_product(e.sess["qa1"], "Metformin HCl tablets", "MET")
+    v1 = wf.upload_document(e.sess["qc1"], "QC format", "MET", "QC-FRM-118", "CC-1", e.master)
+    wf.approve_version(e.sess["qa1"], v1)
+    wf.make_effective(e.sess["qa1"], v1, dt.date(2026, 12, 3))
+    wf.approve_issue(e.sess["qa1"], wf.request_issue(e.sess["qc1"], v1, 2)["issue_id"], lambda *a: True)
+    v2 = wf.upload_document(e.sess["qc1"], "QC format", "MET", "QC-FRM-118", "CC-2", e.master)
+    wf.approve_version(e.sess["qa1"], v2)
+    wf.make_effective(e.sess["qa1"], v2, dt.date(2026, 12, 3), confirm=True)
+    w.refresh_all()
+    returns, dest = tab(ui.ReturnsTab), tab(ui.DestructionTab)
+    assert not returns.table.isColumnHidden(5)  # days pending shown in Pro
+    for _ in range(2):
+        returns.table.selectRow(0)
+        returns.retrieve()
+    assert returns.table.rowCount() == 0 and dest.todo.rowCount() == 2
+    assert dest.recon.item(0, 9).text() == "Open"
+    shots = os.environ.get("DOCUGATE_SHOTS")
+    if shots:
+        w.show()
+        w.tabs.setCurrentIndex(w.tab_objs.index(dest))
+        w.grab().save(f"{shots}/destruction.png")
+    dest.record()  # nothing selected
+    assert "at least one copy" in e.fake.errors[-1]
+    dest.todo.selectAll()
+    dest.record()  # no witness
+    assert "witness is required" in e.fake.errors[-1]
+    dest.witness.setText("W. Witness")
+    dest.todo.selectAll()
+    dest.record()
+    assert "2 copy" in e.fake.infos[-1] and dest.recon.item(0, 9).text() == "Closed"
+    # Base edition: the destruction tab disappears and the engine refuses
+    w.lic = {"state": "active", "writable": True, "edition": "Base", "days_left": 300, "banner": False}
+    w.refresh_all()
+    assert not w.tabs.isTabVisible(w.tab_objs.index(dest)) and returns.table.isColumnHidden(5)
+    with pytest.raises(PermissionError):
+        wf.record_destruction(e.sess["qa1"], ["0001/26"], "Shredding", "W. Witness", edition="Base")

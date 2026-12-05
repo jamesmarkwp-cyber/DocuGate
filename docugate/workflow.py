@@ -1,4 +1,5 @@
 """Document lifecycle: upload, approve, effective/obsolete, issue, print, return."""
+import datetime as dt
 import os
 
 from . import db, features, numbering
@@ -7,6 +8,8 @@ from .stamp import stamp_pdf
 
 DOC_TYPES = ("QC format", "BPCR", "SOP")
 SET_STATUSES = ("Used", "Partly used", "Unused", "Lost or damaged")
+USAGE_REASONS = ("Original", "Repeat", "Retest", "OOS investigation", "OOT investigation")
+DESTRUCTION_METHODS = ("Shredding", "Incineration")
 
 
 class WarningRequired(Exception):
@@ -108,7 +111,7 @@ def _activate(conn, user, v, eff_date):
     db.audit(conn, user, "EFFECTIVE", f"version:{v['id']}", eff_date)
 
 
-def make_effective(s, version_id, effective_date, confirm=False, today=None):
+def make_effective(s, version_id, effective_date, confirm=False, today=None, print_fn=None):
     """QA sets the effective date. The old version is obsoleted automatically, but only
     after the warning (WarningRequired) has been confirmed."""
     require(s, "QA")
@@ -131,10 +134,41 @@ def make_effective(s, version_id, effective_date, confirm=False, today=None):
             conn.execute("UPDATE versions SET status='Scheduled' WHERE id=?", (version_id,))
             db.audit(conn, s.username, "SCHEDULE_EFFECTIVE", f"version:{version_id}", effective_date.isoformat())
             info["status"] = "Scheduled"
+    if info["status"] == "Effective":
+        info["contingency"] = _print_contingency(conn, s.username, version_id, print_fn) if print_fn else "not requested"
+    else:
+        info["contingency"] = "after activation"
     return info
 
 
-def apply_scheduled(s, today=None):
+def _print_contingency(conn, user, version_id, print_fn):
+    """One master copy kept on paper for use while the application is down."""
+    v = _get(conn, "SELECT v.version, v.file_path, v.effective_date, d.doc_code FROM versions v "
+             "JOIN documents d ON d.id=v.document_id WHERE v.id=?", (version_id,), "Version")
+    t = db.now()
+    header = (f"CONTINGENCY MASTER | {v['doc_code']} v{v['version']:02d} | Effective {v['effective_date']} | "
+              f"Printed {t:%d %b %Y %H:%M}")
+    try:
+        ok = bool(print_fn(f"CM-{v['doc_code']}", header, v["file_path"]))
+    except Exception:
+        ok = False
+    with db.tx(conn):
+        conn.execute("INSERT INTO contingency_prints(version_id,printed_at,printed_by,ok) VALUES(?,?,?,?)",
+                     (version_id, t.strftime("%Y-%m-%d %H:%M:%S"), user, int(ok)))
+        db.audit(conn, user, "CONTINGENCY_MASTER" if ok else "CONTINGENCY_MASTER_FAILED", f"version:{version_id}", header)
+    return "printed" if ok else "failed"
+
+
+def print_contingency(s, version_id, print_fn):
+    """Print the contingency master again (for example after a failed print)."""
+    require(s, "QA")
+    v = _get(s.conn, "SELECT status FROM versions WHERE id=?", (version_id,), "Version")
+    if v["status"] != "Effective":
+        raise ValueError("Only an effective version has a contingency master")
+    return _print_contingency(s.conn, s.username, version_id, print_fn)
+
+
+def apply_scheduled(s, today=None, print_fn=None):
     """Run at start-up and daily: activate versions whose effective date has arrived."""
     conn, today = s.conn, _today(today)
     due = conn.execute("SELECT * FROM versions WHERE status='Scheduled' AND effective_date<=?",
@@ -142,6 +176,9 @@ def apply_scheduled(s, today=None):
     with db.tx(conn):
         for v in due:
             _activate(conn, s.username, v, v["effective_date"])
+    if print_fn:
+        for v in due:
+            _print_contingency(conn, s.username, v["id"], print_fn)
     return len(due)
 
 
@@ -313,7 +350,7 @@ def reject_reprint(s, reprint_id, reason):
 
 
 # ---- return and batch mapping ----------------------------------------------
-def return_set(s, set_no, status, batch_no=None):
+def return_set(s, set_no, status, batch_no=None, usage_reason="", incident_no="", deviation_no="", edition="Base"):
     require(s, "QA")
     if status not in SET_STATUSES:
         raise ValueError(f"Status must be one of {SET_STATUSES}")
@@ -328,10 +365,115 @@ def return_set(s, set_no, status, batch_no=None):
             raise ValueError("Batch number is not in the batch register")
     else:
         batch_no = None
+    incident_no, deviation_no = incident_no.strip(), deviation_no.strip()
+    if not features.has(edition, "incident_link"):
+        incident_no = deviation_no = ""
+    if status in ("Used", "Partly used") and features.has(edition, "usage_reason"):
+        if usage_reason not in USAGE_REASONS:
+            raise ValueError("Usage reason is required")
+        if usage_reason != "Original" and not incident_no:
+            raise ValueError(f"An incident number is required for {usage_reason}")
+        if usage_reason == "Original" and s.conn.execute(
+                "SELECT 1 FROM sets st JOIN issues i ON i.id=st.issue_id JOIN versions v ON v.id=i.version_id "
+                "WHERE st.batch_no=? AND st.usage_reason='Original' AND v.document_id="
+                "(SELECT v2.document_id FROM sets s2 JOIN issues i2 ON i2.id=s2.issue_id "
+                "JOIN versions v2 ON v2.id=i2.version_id WHERE s2.set_no=?)", (batch_no, set_no)).fetchone():
+            raise ValueError("This batch already has an Original set for this document. "
+                             "Choose Repeat, Retest, OOS or OOT and give the incident number")
+    else:
+        usage_reason = ""
+    if status == "Lost or damaged" and features.has(edition, "incident_link") and not deviation_no:
+        raise ValueError("A deviation number is required for a lost or damaged set")
     with db.tx(s.conn):
-        s.conn.execute("UPDATE sets SET status=?, batch_no=?, returned_at=?, received_by=? WHERE set_no=?",
-                       (status, batch_no, _ts(), s.username, set_no))
-        db.audit(s.conn, s.username, "RETURN_SET", set_no, f"{status} batch={batch_no}")
+        s.conn.execute("UPDATE sets SET status=?, batch_no=?, returned_at=?, received_by=?, usage_reason=?, "
+                       "incident_no=?, deviation_no=? WHERE set_no=?",
+                       (status, batch_no, _ts(), s.username, usage_reason or None, incident_no or None,
+                        deviation_no or None, set_no))
+        db.audit(s.conn, s.username, "RETURN_SET", set_no,
+                 f"{status} batch={batch_no} reason={usage_reason or '-'} incident={incident_no or '-'} "
+                 f"deviation={deviation_no or '-'}")
+
+
+def retrieve_set(s, set_no):
+    """QA takes back an open copy of an obsolete version."""
+    require(s, "QA")
+    row = _get(s.conn, "SELECT st.status, v.status vstatus FROM sets st JOIN issues i ON i.id=st.issue_id "
+               "JOIN versions v ON v.id=i.version_id WHERE st.set_no=?", (set_no,), "Set")
+    if row["status"] != "Issued":
+        raise ValueError(f"Set {set_no} is {row['status']} and cannot be retrieved")
+    if row["vstatus"] != "Obsolete":
+        raise ValueError("Only copies of an obsolete version are retrieved. Use return for other sets")
+    with db.tx(s.conn):
+        s.conn.execute("UPDATE sets SET status='Retrieved', returned_at=?, received_by=? WHERE set_no=?",
+                       (_ts(), s.username, set_no))
+        db.audit(s.conn, s.username, "RETRIEVE_SET", set_no)
+
+
+def record_destruction(s, set_nos, method, witness, edition="Base"):
+    """Destroy retrieved copies and blank returned sets, with a witness."""
+    require(s, "QA")
+    if not features.has(edition, "destruction"):
+        raise PermissionError("Destruction records are not part of this edition")
+    if not set_nos:
+        raise ValueError("Select at least one copy")
+    if method not in DESTRUCTION_METHODS:
+        raise ValueError(f"Method must be one of {DESTRUCTION_METHODS}")
+    witness = witness.strip()
+    if not witness:
+        raise ValueError("A witness is required")
+    if witness.lower() == s.username.lower():
+        raise PermissionError("The witness must be a different person")
+    for no in set_nos:
+        row = _get(s.conn, "SELECT status FROM sets WHERE set_no=?", (no,), "Set")
+        if row["status"] not in ("Retrieved", "Unused"):
+            raise ValueError(f"Set {no} is {row['status']} and cannot be destroyed")
+    with db.tx(s.conn):
+        for no in set_nos:
+            s.conn.execute("UPDATE sets SET status='Destroyed', destroyed_at=?, destroyed_by=?, "
+                           "destruction_method=?, witness=? WHERE set_no=?", (_ts(), s.username, method, witness, no))
+            db.audit(s.conn, s.username, "DESTROY_SET", no, f"{method}, witness {witness}")
+
+
+def reconciliation(conn):
+    """Per issue: issued = used + awaiting destruction + destroyed + lost + pending return."""
+    out = []
+    for i in conn.execute("SELECT i.id, d.doc_code, v.version FROM issues i JOIN versions v ON v.id=i.version_id "
+                          "JOIN documents d ON d.id=v.document_id WHERE i.status IN ('Printed','PartlyPrinted') "
+                          "ORDER BY i.id").fetchall():
+        c = {r["status"]: r["n"] for r in conn.execute(
+            "SELECT status, COUNT(*) n FROM sets WHERE issue_id=? GROUP BY status", (i["id"],))}
+        row = {"issue_id": i["id"], "doc_code": i["doc_code"], "version": i["version"],
+               "issued": sum(c.values()) - c.get("PrintFailed", 0),
+               "used": c.get("Used", 0) + c.get("Partly used", 0),
+               "awaiting": c.get("Unused", 0) + c.get("Retrieved", 0),
+               "destroyed": c.get("Destroyed", 0), "lost": c.get("Lost or damaged", 0), "pending": c.get("Issued", 0)}
+        row["closed"] = row["pending"] == 0 and row["awaiting"] == 0
+        out.append(row)
+    return out
+
+
+def batch_usage(conn):
+    """Sets used per batch. More than one set is flagged for QA review."""
+    rows = conn.execute(
+        "SELECT batch_no, COUNT(*) n, GROUP_CONCAT(set_no, ', ') sets, "
+        "GROUP_CONCAT(COALESCE(NULLIF(usage_reason,''),'Original'), ', ') reasons, "
+        "GROUP_CONCAT(NULLIF(incident_no,''), ', ') incidents FROM sets "
+        "WHERE batch_no IS NOT NULL AND status IN ('Used','Partly used') GROUP BY batch_no ORDER BY batch_no").fetchall()
+    return [{"batch_no": r["batch_no"], "sets": r["n"], "set_nos": r["sets"], "reasons": r["reasons"],
+             "incidents": r["incidents"] or "", "review": r["n"] > 1} for r in rows]
+
+
+def pending_ageing(conn, today=None):
+    """Open copies and how many days they have been out."""
+    today, out = _today(today), []
+    for r in conn.execute(
+            "SELECT s.set_no, d.doc_code, v.version, v.status vstatus, s.printed_at FROM sets s "
+            "JOIN issues i ON i.id=s.issue_id JOIN versions v ON v.id=i.version_id "
+            "JOIN documents d ON d.id=v.document_id WHERE s.status='Issued' ORDER BY s.id"):
+        days = (today - dt.date.fromisoformat(r["printed_at"][:10])).days if r["printed_at"] else None
+        out.append({"set_no": r["set_no"], "doc_code": r["doc_code"], "version": r["version"],
+                    "version_status": r["vstatus"], "days": days})
+    return out
 
 
 # ---- copies and reports -----------------------------------------------------

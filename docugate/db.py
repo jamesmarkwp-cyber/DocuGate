@@ -33,7 +33,11 @@ CREATE TABLE IF NOT EXISTS issues(
 CREATE TABLE IF NOT EXISTS sets(
   id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id),
   set_no TEXT UNIQUE NOT NULL, printed_at TEXT, status TEXT NOT NULL DEFAULT 'Issued',
-  batch_no TEXT, returned_at TEXT, received_by TEXT);
+  batch_no TEXT, returned_at TEXT, received_by TEXT, usage_reason TEXT, incident_no TEXT, deviation_no TEXT,
+  destroyed_at TEXT, destroyed_by TEXT, destruction_method TEXT, witness TEXT);
+CREATE TABLE IF NOT EXISTS contingency_prints(
+  id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES versions(id), printed_at TEXT NOT NULL,
+  printed_by TEXT NOT NULL, ok INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reprints(
   id INTEGER PRIMARY KEY, set_id INTEGER NOT NULL REFERENCES sets(id), requested_by TEXT NOT NULL,
   requested_at TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Requested',
@@ -56,11 +60,25 @@ def now():
     return datetime.now()
 
 
+NEW_COLUMNS = {"sets": {"usage_reason": "TEXT", "incident_no": "TEXT", "deviation_no": "TEXT", "destroyed_at": "TEXT",
+                        "destroyed_by": "TEXT", "destruction_method": "TEXT", "witness": "TEXT"}}
+
+
+def _ensure_columns(conn):
+    """Bring a database made by an older version up to date."""
+    for table, cols in NEW_COLUMNS.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for col, typ in cols.items():
+            if col not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+
+
 def connect(path):
     conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(SCHEMA)
+    _ensure_columns(conn)
     return conn
 
 

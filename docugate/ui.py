@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QDate, QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
+    QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget)
 
@@ -22,7 +22,7 @@ QPushButton { background: #0f4c5c; color: white; border: 0; border-radius: 4px; 
 QPushButton:disabled { background: #b8c4c8; }
 QGroupBox { font-weight: 600; border: 1px solid #b8c4c8; border-radius: 6px; margin-top: 10px; padding: 10px; }
 QGroupBox::title { subcontrol-origin: margin; left: 10px; color: #0f4c5c; }
-QTabBar::tab { padding: 8px 16px; }
+QTabBar::tab { padding: 8px 12px; }
 QTabBar::tab:selected { color: #0f4c5c; font-weight: 600; }
 QHeaderView::section { background: #0f4c5c; color: white; padding: 4px; border: 0; }
 #banner { background: #fff3cd; color: #6b5200; padding: 6px 12px; }
@@ -84,6 +84,13 @@ def selected_id(t):
     if r < 0:
         raise ValueError("Select a row first")
     return t.item(r, 0).data(Qt.UserRole)
+
+
+def selected_text(t, col=0):
+    r = t.currentRow()
+    if r < 0:
+        raise ValueError("Select a row first")
+    return t.item(r, col).text()
 
 
 def store_master(src, home):
@@ -203,19 +210,22 @@ class Tab(QWidget):
 
 class DashboardTab(Tab):
     QUERIES = [
-        ("Awaiting approval", "SELECT COUNT(*) FROM versions WHERE status='Draft'"),
-        ("Issue requests", "SELECT COUNT(*) FROM issues WHERE status='Requested'"),
+        ("Awaiting approval", "SELECT COUNT(*) FROM versions WHERE status='Draft'", None),
+        ("Issue requests", "SELECT COUNT(*) FROM issues WHERE status='Requested'", None),
+        ("Re-print requests", "SELECT COUNT(*) FROM reprints WHERE status IN ('Requested','PrintFailed')", None),
         ("Copies to retrieve", "SELECT COUNT(*) FROM sets s JOIN issues i ON i.id=s.issue_id "
-                               "JOIN versions v ON v.id=i.version_id WHERE v.status='Obsolete' AND s.status='Issued'"),
-        ("Scheduled versions", "SELECT COUNT(*) FROM versions WHERE status='Scheduled'"),
-        ("Re-print requests", "SELECT COUNT(*) FROM reprints WHERE status IN ('Requested','PrintFailed')"),
+                               "JOIN versions v ON v.id=i.version_id WHERE v.status='Obsolete' AND s.status='Issued'", None),
+        ("Scheduled versions", "SELECT COUNT(*) FROM versions WHERE status='Scheduled'", None),
+        ("Batches with multiple sets", "SELECT COUNT(*) FROM (SELECT batch_no FROM sets WHERE batch_no IS NOT NULL "
+                                       "AND status IN ('Used','Partly used') GROUP BY batch_no HAVING COUNT(*)>1)",
+         "usage_reason"),
     ]
 
     def __init__(self, win):
         super().__init__(win)
-        lay = QHBoxLayout(self)
-        self.values = {}
-        for name, _ in self.QUERIES:
+        lay = QGridLayout(self)
+        self.values, self.tiles = {}, {}
+        for n, (name, _, _) in enumerate(self.QUERIES):
             tile = QWidget()
             tile.setObjectName("tile")
             v = QVBoxLayout(tile)
@@ -223,11 +233,13 @@ class DashboardTab(Tab):
             num.setStyleSheet("font-size:30px;font-weight:600;color:#0f4c5c")
             v.addWidget(QLabel(name))
             v.addWidget(num)
-            self.values[name] = num
-            lay.addWidget(tile)
+            self.values[name], self.tiles[name] = num, tile
+            lay.addWidget(tile, n // 3, n % 3)
+        lay.setRowStretch(2, 1)
 
     def refresh(self):
-        for name, q in self.QUERIES:
+        for name, q, feat in self.QUERIES:
+            self.tiles[name].setVisible(feat is None or features.has(self.win.edition, feat))
             self.values[name].setText(str(self.conn.execute(q).fetchone()[0]))
 
 
@@ -239,7 +251,8 @@ class DocumentsTab(Tab):
         row = QHBoxLayout()
         self.btn = {}
         for label, fn in (("Upload", self.upload), ("Approve", self.approve),
-                          ("Make effective", self.effective), ("Uncontrolled copy", self.download)):
+                          ("Make effective", self.effective), ("Uncontrolled copy", self.download),
+                          ("Contingency master", self.contingency)):
             b = QPushButton(label)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -260,6 +273,7 @@ class DocumentsTab(Tab):
         self.btn["Upload"].setEnabled(writable and role in ("QA", "QC", "Manufacturing"))
         self.btn["Approve"].setEnabled(writable and role == "QA")
         self.btn["Make effective"].setEnabled(writable and role == "QA")
+        self.btn["Contingency master"].setEnabled(writable and role == "QA")
 
     @guarded
     def upload(self):
@@ -294,14 +308,21 @@ class DocumentsTab(Tab):
             return
         day = date.date().toPython()
         try:
-            wf.make_effective(self.s, vid, day)
+            info = wf.make_effective(self.s, vid, day, print_fn=self.win.print_fn)
         except wf.WarningRequired as w:
             copies = ", ".join(w.info["open_copies"]) or "none"
             if not dialogs.confirm(self, f"Version {w.info['obsoletes']:02d} will be obsoleted automatically on "
                                          f"{day}. It can no longer be issued.\nOpen copies: {copies}\n\nContinue?"):
                 return
-            wf.make_effective(self.s, vid, day, confirm=True)
+            info = wf.make_effective(self.s, vid, day, confirm=True, print_fn=self.win.print_fn)
+        if info.get("contingency") in ("printed", "failed"):
+            more = " Use 'Contingency master' to print it again." if info["contingency"] == "failed" else ""
+            dialogs.info(self, f"Contingency master {info['contingency']}.{more}")
         self.win.refresh_all()
+
+    @guarded
+    def contingency(self):
+        dialogs.info(self, "Contingency master " + wf.print_contingency(self.s, selected_id(self.table), self.win.print_fn) + ".")
 
     @guarded
     def download(self):
@@ -461,17 +482,40 @@ class ReturnsTab(Tab):
         lay = QVBoxLayout(self)
         self.set, self.status, self.batch = QComboBox(), QComboBox(), QComboBox()
         self.status.addItems(wf.SET_STATUSES)
+        self.reason, self.reason_label = QComboBox(), QLabel("Usage reason")
+        self.reason.addItems(wf.USAGE_REASONS)
+        self.incident, self.deviation = QLineEdit(), QLineEdit()
+        self.incident.setPlaceholderText("Incident / investigation no.")
+        self.deviation.setPlaceholderText("Deviation no.")
         self.btn = QPushButton("Receive and record")
+        self.retrieve_btn = QPushButton("Mark selected as retrieved")
         self.btn.clicked.connect(self.receive)
-        form = QHBoxLayout()
-        for w in (QLabel("Set"), self.set, QLabel("Status"), self.status, QLabel("Batch"), self.batch, self.btn):
-            form.addWidget(w)
-        form.addStretch()
-        self.table = make_table(["Set", "Document", "Ver", "Version status", "Printed"])
-        lay.addLayout(form)
+        self.retrieve_btn.clicked.connect(self.retrieve)
+        self.status.currentIndexChanged.connect(self.sync)
+        self.reason.currentIndexChanged.connect(self.sync)
+        row1, row2 = QHBoxLayout(), QHBoxLayout()
+        for w in (QLabel("Set"), self.set, QLabel("Status"), self.status, QLabel("Batch"), self.batch):
+            row1.addWidget(w)
+        row1.addStretch()
+        for w in (self.reason_label, self.reason, self.incident, self.deviation, self.btn, self.retrieve_btn):
+            row2.addWidget(w)
+        row2.addStretch()
+        self.table = make_table(["Set", "Document", "Ver", "Version status", "Printed", "Days pending"])
+        lay.addLayout(row1)
+        lay.addLayout(row2)
         lay.addWidget(self.table)
+        self.sync()
+
+    def sync(self, *_):
+        ed, st = self.win.edition, self.status.currentText()
+        show_reason = st in ("Used", "Partly used") and features.has(ed, "usage_reason")
+        self.reason_label.setVisible(show_reason)
+        self.reason.setVisible(show_reason)
+        self.incident.setVisible(show_reason and self.reason.currentText() != "Original" and features.has(ed, "incident_link"))
+        self.deviation.setVisible(st == "Lost or damaged" and features.has(ed, "incident_link"))
 
     def refresh(self):
+        age = {r["set_no"]: r for r in wf.pending_ageing(self.conn)}
         rows = self.conn.execute(
             "SELECT s.set_no, d.doc_code, v.version, v.status, s.printed_at FROM sets s "
             "JOIN issues i ON i.id=s.issue_id JOIN versions v ON v.id=i.version_id "
@@ -482,14 +526,72 @@ class ReturnsTab(Tab):
         self.batch.addItem("", None)
         for b in self.conn.execute("SELECT batch_no FROM batches WHERE status='Issued' ORDER BY id"):
             self.batch.addItem(b["batch_no"], b["batch_no"])
-        fill(self.table, [(r["set_no"], r["doc_code"], f"{r['version']:02d}", r["status"], r["printed_at"]) for r in rows])
+        fill(self.table, [(r["set_no"], r["doc_code"], f"{r['version']:02d}", r["status"], r["printed_at"],
+                           age[r["set_no"]]["days"]) for r in rows])
+        self.table.setColumnHidden(5, not features.has(self.win.edition, "reconciliation"))
+        self.sync()
+
+    def apply_role(self, role, writable):
+        self.btn.setEnabled(writable and role == "QA")
+        self.retrieve_btn.setEnabled(writable and role == "QA")
+
+    @guarded
+    def receive(self):
+        wf.return_set(self.s, self.set.currentText(), self.status.currentText(), self.batch.currentData(),
+                      usage_reason=self.reason.currentText(), incident_no=self.incident.text(),
+                      deviation_no=self.deviation.text(), edition=self.win.edition)
+        self.incident.clear()
+        self.deviation.clear()
+        self.win.refresh_all()
+
+    @guarded
+    def retrieve(self):
+        wf.retrieve_set(self.s, selected_text(self.table))
+        self.win.refresh_all()
+
+
+class DestructionTab(Tab):
+    feature = "destruction"
+
+    def __init__(self, win):
+        super().__init__(win)
+        lay = QVBoxLayout(self)
+        self.todo = make_table(["Set", "Document", "Ver", "Status"])
+        self.todo.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.method, self.witness = QComboBox(), QLineEdit()
+        self.method.addItems(wf.DESTRUCTION_METHODS)
+        self.witness.setPlaceholderText("Witness name and ID")
+        self.btn = QPushButton("Record destruction")
+        self.btn.clicked.connect(self.record)
+        row = QHBoxLayout()
+        for w in (QLabel("Method"), self.method, self.witness, self.btn):
+            row.addWidget(w)
+        self.recon = make_table(["Issue", "Document", "Ver", "Issued", "Used", "Awaiting",
+                                 "Destroyed", "Lost", "Pending", "Status"])
+        lay.addWidget(QLabel("<b>Awaiting destruction</b> (retrieved copies and unused sets)"))
+        lay.addWidget(self.todo)
+        lay.addLayout(row)
+        lay.addWidget(QLabel("<b>Reconciliation</b>"))
+        lay.addWidget(self.recon)
+
+    def refresh(self):
+        fill(self.todo, [(r["set_no"], r["doc_code"], f"{r['version']:02d}", r["status"]) for r in self.conn.execute(
+            "SELECT st.set_no, d.doc_code, v.version, st.status FROM sets st JOIN issues i ON i.id=st.issue_id "
+            "JOIN versions v ON v.id=i.version_id JOIN documents d ON d.id=v.document_id "
+            "WHERE st.status IN ('Retrieved','Unused') ORDER BY st.id")])
+        fill(self.recon, [(f"IR-{r['issue_id']:04d}", r["doc_code"], f"{r['version']:02d}", r["issued"], r["used"],
+                           r["awaiting"], r["destroyed"], r["lost"], r["pending"], "Closed" if r["closed"] else "Open")
+                          for r in wf.reconciliation(self.conn)])
 
     def apply_role(self, role, writable):
         self.btn.setEnabled(writable and role == "QA")
 
     @guarded
-    def receive(self):
-        wf.return_set(self.s, self.set.currentText(), self.status.currentText(), self.batch.currentData())
+    def record(self):
+        nos = [self.todo.item(r, 0).text() for r in sorted({i.row() for i in self.todo.selectedIndexes()})]
+        wf.record_destruction(self.s, nos, self.method.currentText(), self.witness.text(), edition=self.win.edition)
+        self.witness.clear()
+        dialogs.info(self, f"Destruction recorded for {len(nos)} copy(ies).")
         self.win.refresh_all()
 
 
@@ -500,24 +602,28 @@ class RegistersTab(Tab):
         self.tabs = QTabWidget()
         self.issue = make_table(["Set", "Document", "Ver", "Status", "Batch", "Printed", "Requested by", "Reprints"])
         self.batches = make_table(["Batch no.", "Status", "Void reason"])
-        self.retrieval = make_table(["Set", "Document", "Obsolete version"])
+        self.usage = make_table(["Batch", "Sets", "Set numbers", "Reasons", "Incidents", "Review"])
+        self.retrieval = make_table(["Set", "Document", "Obsolete version", "Days pending"])
         self.audit = make_table(["Time", "User", "Action", "Entity", "Detail"])
         self.verify = QPushButton("Verify audit trail")
         self.verify.clicked.connect(self.check)
-        for name, t in (("Issue register", self.issue), ("Batch register", self.batches),
+        for name, t in (("Issue register", self.issue), ("Batch register", self.batches), ("Batch usage", self.usage),
                         ("Retrieval list", self.retrieval), ("Audit trail", self.audit)):
             self.tabs.addTab(t, name)
         lay.addWidget(self.tabs)
         lay.addWidget(self.verify)
 
     def refresh(self):
+        ed = self.win.edition
         fill(self.issue, [(r["set_no"], r["doc_code"], f"{r['version']:02d}", r["status"], r["batch_no"],
                            r["printed_at"], r["requested_by"], r["reprints"]) for r in wf.issue_register(self.conn)])
         fill(self.batches, [tuple(r) for r in self.conn.execute("SELECT batch_no,status,void_reason FROM batches ORDER BY id")])
-        fill(self.retrieval, [tuple(r) for r in self.conn.execute(
-            "SELECT s.set_no, d.doc_code, v.version FROM sets s JOIN issues i ON i.id=s.issue_id "
-            "JOIN versions v ON v.id=i.version_id JOIN documents d ON d.id=v.document_id "
-            "WHERE v.status='Obsolete' AND s.status='Issued' ORDER BY s.id")])
+        fill(self.usage, [(b["batch_no"], b["sets"], b["set_nos"], b["reasons"], b["incidents"],
+                           "Review" if b["review"] else "") for b in wf.batch_usage(self.conn)])
+        self.tabs.setTabVisible(2, features.has(ed, "usage_reason"))
+        fill(self.retrieval, [(r["set_no"], r["doc_code"], f"{r['version']:02d}", r["days"])
+                              for r in wf.pending_ageing(self.conn) if r["version_status"] == "Obsolete"])
+        self.retrieval.setColumnHidden(3, not features.has(ed, "reconciliation"))
         fill(self.audit, [tuple(r) for r in self.conn.execute(
             "SELECT ts,user,action,entity,detail FROM audit ORDER BY id DESC LIMIT 500")])
 
@@ -690,8 +796,9 @@ class MainWindow(QMainWindow):
         top.addWidget(switch)
         self.tabs = QTabWidget()
         self.tab_objs = [DashboardTab(self), DocumentsTab(self), IssueTab(self), ReprintTab(self), ReturnsTab(self),
-                         RegistersTab(self), AdminTab(self)]
-        for name, t in zip(("Dashboard", "Documents", "Issue", "Re-print", "Returns", "Registers", "Admin"), self.tab_objs):
+                         DestructionTab(self), RegistersTab(self), AdminTab(self)]
+        names = ("Dashboard", "Documents", "Issue", "Re-print", "Returns", "Destruction", "Registers", "Admin")
+        for name, t in zip(names, self.tab_objs):
             self.tabs.addTab(t, name)
         lay.addLayout(top)
         lay.addWidget(self.banner)
@@ -727,6 +834,8 @@ class MainWindow(QMainWindow):
 
     def set_session(self, session):
         self.session = session
+        if self.lic.get("writable"):
+            wf.apply_scheduled(session, print_fn=self.print_fn)
         self.who.setText(f"{session.full_name} ({session.role})")
         self.refresh_all()
 
@@ -735,7 +844,9 @@ class MainWindow(QMainWindow):
         self.banner.setText(text)
         self.banner.setVisible(bool(text))
         writable = self.lic.get("writable", False)
-        for t in self.tab_objs:
+        for i, t in enumerate(self.tab_objs):
+            feat = getattr(t, "feature", None)
+            self.tabs.setTabVisible(i, feat is None or features.has(self.edition, feat))
             t.refresh()
             t.apply_role(self.session.role, writable)
 
