@@ -70,3 +70,38 @@ def unlock(s, username):
     with db.tx(s.conn):
         s.conn.execute("UPDATE users SET locked=0, failed=0 WHERE username=?", (username,))
         db.audit(s.conn, s.username, "UNLOCK_USER", username)
+
+
+def verify_user(conn, username, password):
+    """Check a password for any active user. Wrong attempts count towards the lockout."""
+    u = conn.execute("SELECT * FROM users WHERE username=? AND active=1", (username,)).fetchone()
+    if u is None:
+        raise PermissionError("Signature rejected: unknown user")
+    if u["locked"]:
+        raise PermissionError("Account locked. Contact Admin")
+    if password and hmac.compare_digest(_hash(password, u["salt"]), u["pw_hash"]):
+        return u
+    failed = u["failed"] + 1
+    with db.tx(conn):
+        conn.execute("UPDATE users SET failed=?, locked=? WHERE id=?", (failed, 1 if failed >= MAX_FAILED else 0, u["id"]))
+        db.audit(conn, username, "ESIGN_FAILED", username, f"attempt {failed}")
+        if failed >= MAX_FAILED:
+            db.audit(conn, username, "ACCOUNT_LOCKED", username)
+    raise PermissionError("Signature rejected: wrong password")
+
+
+def check_password(s, password):
+    """Re-authentication at the moment of signing (21 CFR Part 11)."""
+    return verify_user(s.conn, s.username, password)
+
+
+def record_signature(conn, s, meaning, entity, detail=""):
+    """Store the signature manifestation: who, when, meaning. Call inside a transaction."""
+    ts = db.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("INSERT INTO signatures(ts,username,full_name,meaning,entity,detail) VALUES(?,?,?,?,?,?)",
+                 (ts, s.username, s.full_name or s.username, meaning, entity, detail))
+    db.audit(conn, s.username, "ESIGN", entity, f"{meaning}. {detail}".strip())
+
+
+def signature_text(row):
+    return f"Electronically signed by {row['full_name']} ({row['username']}) on {row['ts']}. Meaning: {row['meaning']}"

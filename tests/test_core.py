@@ -359,12 +359,12 @@ def test_return_rules_by_edition(env):
         wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v, 1)["issue_id"], ok_print)
     s2, s3 = "0002/26", "0003/26"
     with pytest.raises(ValueError, match="Usage reason is required"):
-        wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", edition="Pro")
+        wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", edition="Pro", password=PW)
     with pytest.raises(ValueError, match="incident number is required for Retest"):
-        wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", usage_reason="Retest", edition="Pro")
-    wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", usage_reason="Retest", incident_no="INC-1", edition="Pro")
+        wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", usage_reason="Retest", edition="Pro", password=PW)
+    wf.return_set(env.qa1, s2, "Used", "B-MET-26-0001", usage_reason="Retest", incident_no="INC-1", edition="Pro", password=PW)
     with pytest.raises(ValueError, match="deviation number is required"):
-        wf.return_set(env.qa1, s3, "Lost or damaged", edition="Pro")
+        wf.return_set(env.qa1, s3, "Lost or damaged", edition="Pro", password=PW)
     wf.return_set(env.qa1, s3, "Lost or damaged", edition="Base")  # Base: not needed
     row = env.conn.execute("SELECT usage_reason, incident_no FROM sets WHERE set_no=?", (s2,)).fetchone()
     assert (row["usage_reason"], row["incident_no"]) == ("Retest", "INC-1")
@@ -373,22 +373,22 @@ def test_return_rules_by_edition(env):
 def test_second_original_for_same_batch_and_document_is_refused(env):
     v, no = used_set_env(env)
     wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v, 1)["issue_id"], ok_print)
-    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro", password=PW)
     with pytest.raises(ValueError, match="already has an Original"):
-        wf.return_set(env.qa1, "0002/26", "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+        wf.return_set(env.qa1, "0002/26", "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro", password=PW)
     # a different document for the same batch may have its own Original
     v2 = effective(env, env.qc1, "QC format", "QC-FRM-200", "CC-7")
     wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v2, 1)["issue_id"], ok_print)
-    wf.return_set(env.qa1, "0003/26", "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+    wf.return_set(env.qa1, "0003/26", "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro", password=PW)
 
 
 def test_batch_usage_flags_multiple_sets(env):
     v, no = used_set_env(env)
     wf.approve_issue(env.qa1, wf.request_issue(env.qc1, v, 1)["issue_id"], ok_print)
-    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro")
+    wf.return_set(env.qa1, no, "Used", "B-MET-26-0001", usage_reason="Original", edition="Pro", password=PW)
     assert wf.batch_usage(env.conn)[0]["review"] is False
     wf.return_set(env.qa1, "0002/26", "Partly used", "B-MET-26-0001", usage_reason="OOS investigation",
-                  incident_no="INC-9", edition="Pro")
+                  incident_no="INC-9", edition="Pro", password=PW)
     b = wf.batch_usage(env.conn)[0]
     assert b["review"] and b["sets"] == 2 and "INC-9" in b["incidents"] and "OOS investigation" in b["reasons"]
 
@@ -411,14 +411,14 @@ def test_retrieval_destruction_and_reconciliation(env):
     with pytest.raises(PermissionError, match="not part of this edition"):
         wf.record_destruction(env.qa1, ["0001/26"], "Shredding", "W. Witness", edition="Base")
     with pytest.raises(PermissionError, match="different person"):
-        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", "QA1", edition="Pro")
+        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", "QA1", edition="Pro", password=PW)
     with pytest.raises(ValueError, match="witness is required"):
-        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", " ", edition="Pro")
+        wf.record_destruction(env.qa1, ["0001/26"], "Shredding", " ", edition="Pro", password=PW)
     with pytest.raises(ValueError, match="cannot be destroyed"):
-        wf.record_destruction(env.qa1, ["0003/26"], "Shredding", "W. Witness", edition="Pro")  # still out
-    wf.record_destruction(env.qa1, ["0001/26", "0002/26"], "Shredding", "W. Witness", edition="Pro")
+        wf.record_destruction(env.qa1, ["0003/26"], "Shredding", "W. Witness", edition="Pro", password=PW)  # still out
+    wf.record_destruction(env.qa1, ["0001/26", "0002/26"], "Shredding", "W. Witness", edition="Pro", password=PW)
     wf.retrieve_set(env.qa1, "0003/26")
-    wf.record_destruction(env.qa1, ["0003/26"], "Incineration", "W. Witness", edition="MaxPro")
+    wf.record_destruction(env.qa1, ["0003/26"], "Incineration", "W. Witness", edition="MaxPro", password=PW)
     row = wf.reconciliation(env.conn)[0]
     assert (row["destroyed"], row["pending"], row["awaiting"], row["closed"]) == (3, 0, 0, True)
     assert db.verify_audit(env.conn)[0]
@@ -434,3 +434,124 @@ def test_old_database_is_upgraded(tmp_path):
     conn = db.connect(path)
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(sets)")}
     assert {"usage_reason", "incident_no", "deviation_no", "witness"} <= cols
+
+
+# ---------------------------------------------------------------- phase 4: e-signature and SOP training
+def test_esignature_requires_password_in_pro_only(env):
+    vid = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    with pytest.raises(PermissionError, match="wrong password"):
+        wf.approve_version(env.qa1, vid, edition="Pro")
+    with pytest.raises(PermissionError, match="wrong password"):
+        wf.approve_version(env.qa1, vid, edition="Pro", password="nope")
+    assert env.conn.execute("SELECT status FROM versions WHERE id=?", (vid,)).fetchone()["status"] == "Draft"
+    wf.approve_version(env.qa1, vid, edition="Pro", password=PW)
+    sig = env.conn.execute("SELECT * FROM signatures").fetchone()
+    assert (sig["username"], sig["meaning"], sig["ts"]) == ("qa1", "Approved", "2026-12-03 10:42:00")
+    assert "Electronically signed by QA1 (qa1) on 2026-12-03 10:42:00. Meaning: Approved" == security.signature_text(sig)
+    v2 = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-119", "CC-2", env.master)
+    wf.approve_version(env.qa1, v2)  # Base: no password, no signature record
+    assert env.conn.execute("SELECT COUNT(*) FROM signatures").fetchone()[0] == 1
+
+
+def test_esignature_failures_lock_the_account(env):
+    vid = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    for _ in range(5):
+        with pytest.raises(PermissionError):
+            wf.approve_version(env.qa2, vid, edition="Pro", password="bad")
+    with pytest.raises(PermissionError, match="locked"):
+        wf.approve_version(env.qa2, vid, edition="Pro", password=PW)
+    assert env.conn.execute("SELECT COUNT(*) FROM audit WHERE action='ESIGN_FAILED'").fetchone()[0] == 5
+
+
+def test_every_pro_action_is_signed(env):
+    pro = dict(edition="Pro", password=PW)
+    vid = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    wf.approve_version(env.qa1, vid, **pro)
+    wf.make_effective(env.qa1, vid, env.clock.d.date(), **pro)
+    q = wf.request_issue(env.qc1, vid, 2)
+    wf.approve_issue(env.qa1, q["issue_id"], ok_print, **pro)
+    rid = wf.request_reprint(env.qc1, "0001/26", "Torn", edition="Pro")
+    wf.approve_reprint(env.qa1, rid, ok_print, **pro)
+    env.conn.execute("INSERT INTO batches(batch_no,status) VALUES('B-1','Issued')")
+    wf.return_set(env.qa1, "0001/26", "Used", "B-1", usage_reason="Original", **pro)
+    with pytest.raises(PermissionError):
+        wf.return_set(env.qa1, "0002/26", "Unused", edition="Pro")  # no password: nothing changes
+    assert env.conn.execute("SELECT status FROM sets WHERE set_no='0002/26'").fetchone()["status"] == "Issued"
+    wf.return_set(env.qa1, "0002/26", "Unused", **pro)
+    wf.record_destruction(env.qa1, ["0002/26"], "Shredding", "W. Witness", **pro)
+    meanings = [r["meaning"] for r in env.conn.execute("SELECT meaning FROM signatures ORDER BY id")]
+    assert meanings == ["Approved", "Authorised effective date", "Approved issue", "Approved re-print",
+                        "Received", "Received", "Destruction recorded"]
+    assert db.verify_audit(env.conn)[0]
+
+
+def make_sop(env, code="SOP-QA-014", cc="CC-1"):
+    vid = wf.upload_document(env.qc1, "SOP", "MET", code, cc, env.master)
+    wf.approve_version(env.qa1, vid)
+    return vid
+
+
+def test_sop_training_gate_in_pro_but_not_in_base(env):
+    base_sop = make_sop(env)
+    wf.make_effective(env.qa1, base_sop, env.clock.d.date())  # Base: no gate
+    pro = dict(edition="Pro", password=PW)
+    sop = make_sop(env, "SOP-QA-020")
+    with pytest.raises(ValueError, match="Authorise usage"):
+        wf.make_effective(env.qa1, sop, env.clock.d.date(), **pro)
+    with pytest.raises(PermissionError):
+        wf.issue_training_copy(env.qa1, sop, 1, ok_print, edition="Base")
+    seen = []
+    out = wf.issue_training_copy(env.qa1, sop, 2, lambda n, h, p: seen.append(h) or True, edition="Pro")
+    assert out["sets"] == ["T-0001/26", "T-0002/26"] and "TRAINING COPY" in seen[0]
+    with pytest.raises(ValueError, match="mandatory"):
+        wf.authorise_usage(env.qa1, sop, "", **pro)
+    with pytest.raises(ValueError, match="between 0 and 100"):
+        wf.authorise_usage(env.qa1, sop, 120, **pro)
+    people = [{"emp_id": "E10482", "name": "R. Sharma", "dept": "QC", "reason": "On leave"}]
+    with pytest.raises(ValueError, match="reason is required"):
+        wf.authorise_usage(env.qa1, sop, 92, pending=people, **pro)
+    with pytest.raises(ValueError, match="List the pending"):
+        wf.authorise_usage(env.qa1, sop, 92, reason="Leave", **pro)
+    with pytest.raises(ValueError, match="mandatory for every person"):
+        wf.authorise_usage(env.qa1, sop, 92, reason="Leave", pending=[dict(people[0], dept="")],
+                           second_user="qa2", second_password=PW, **pro)
+    with pytest.raises(PermissionError, match="second QA user"):
+        wf.authorise_usage(env.qa1, sop, 92, reason="Leave", pending=people, **pro)
+    with pytest.raises(PermissionError, match="second QA user"):
+        wf.authorise_usage(env.qa1, sop, 92, reason="Leave", pending=people, second_user="qa1", second_password=PW, **pro)
+    with pytest.raises(PermissionError, match="must be a QA user"):
+        wf.authorise_usage(env.qa1, sop, 92, reason="Leave", pending=people, second_user="qc1", second_password=PW, **pro)
+    with pytest.raises(PermissionError, match="wrong password"):
+        wf.authorise_usage(env.qa1, sop, 92, reason="Leave", pending=people, second_user="qa2", second_password="bad", **pro)
+    assert env.conn.execute("SELECT COUNT(*) FROM training_auth").fetchone()[0] == 0  # nothing saved by failures
+    r = wf.authorise_usage(env.qa1, sop, 92, reason="Two analysts on leave until 10 Dec", pending=people,
+                           second_user="qa2", second_password=PW, **pro)
+    assert r["exception"] and r["pending"] == 1
+    meanings = [x["meaning"] for x in env.conn.execute("SELECT meaning FROM signatures ORDER BY id")]
+    assert meanings[-2:] == ["Authorised usage", "Confirmed training exception"]
+    assert env.conn.execute("SELECT username FROM signatures ORDER BY id DESC LIMIT 1").fetchone()[0] == "qa2"
+    with pytest.raises(ValueError, match="already authorised"):
+        wf.authorise_usage(env.qa1, sop, 100, **pro)
+    assert wf.pending_training(env.conn)[0]["emp_id"] == "E10482"
+    wf.make_effective(env.qa1, sop, env.clock.d.date(), **pro)  # gate passed
+    wf.close_pending_training(env.qa1, wf.pending_training(env.conn)[0]["id"])
+    assert wf.pending_training(env.conn) == []
+    with pytest.raises(ValueError, match="already closed"):
+        wf.close_pending_training(env.qa1, 1)
+    assert db.verify_audit(env.conn)[0]
+
+
+def test_full_training_needs_no_second_signature_and_training_copies_are_reconciled(env):
+    pro = dict(edition="Pro", password=PW)
+    sop = make_sop(env)
+    wf.issue_training_copy(env.qa1, sop, 1, ok_print, edition="Pro")
+    assert wf.authorise_usage(env.qa1, sop, "100", **pro)["exception"] is False
+    wf.make_effective(env.qa1, sop, env.clock.d.date(), **pro)
+    assert wf.pending_training(env.conn) == []
+    reg = wf.issue_register(env.conn)
+    assert reg[0]["set_no"] == "T-0001/26" and wf.reconciliation(env.conn)[0]["pending"] == 1
+    with pytest.raises(ValueError, match="after approval"):
+        wf.issue_training_copy(env.qa1, sop, 1, ok_print, edition="Pro")  # already effective
+    qc = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-3")
+    with pytest.raises(ValueError, match="SOPs only"):
+        wf.authorise_usage(env.qa1, qc, 100, **pro)

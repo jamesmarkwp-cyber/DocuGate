@@ -44,6 +44,12 @@ class Dialogs:
     def ask_text(self, parent, label):
         return QInputDialog.getText(parent, "DocuGate", label)
 
+    def ask_password(self, parent, label):
+        return QInputDialog.getText(parent, "DocuGate", label, QLineEdit.Password)
+
+    def ask_int(self, parent, label, default, low, high):
+        return QInputDialog.getInt(parent, "DocuGate", label, default, low, high)
+
 
 dialogs = Dialogs()
 ERRORS = (ValueError, PermissionError, LookupError, FileNotFoundError, sqlite3.IntegrityError, RuntimeError)
@@ -216,6 +222,7 @@ class DashboardTab(Tab):
         ("Copies to retrieve", "SELECT COUNT(*) FROM sets s JOIN issues i ON i.id=s.issue_id "
                                "JOIN versions v ON v.id=i.version_id WHERE v.status='Obsolete' AND s.status='Issued'", None),
         ("Scheduled versions", "SELECT COUNT(*) FROM versions WHERE status='Scheduled'", None),
+        ("Training follow-up", "SELECT COUNT(*) FROM training_pending WHERE closed_at IS NULL", "sop_training"),
         ("Batches with multiple sets", "SELECT COUNT(*) FROM (SELECT batch_no FROM sets WHERE batch_no IS NOT NULL "
                                        "AND status IN ('Used','Partly used') GROUP BY batch_no HAVING COUNT(*)>1)",
          "usage_reason"),
@@ -287,7 +294,8 @@ class DocumentsTab(Tab):
 
     @guarded
     def approve(self):
-        wf.approve_version(self.s, selected_id(self.table))
+        vid = selected_id(self.table)
+        wf.approve_version(self.s, vid, edition=self.win.edition, password=self.win.ask_sign("Approved"))
         self.win.refresh_all()
 
     @guarded
@@ -307,14 +315,15 @@ class DocumentsTab(Tab):
         if dlg.exec() != QDialog.Accepted:
             return
         day = date.date().toPython()
+        sign = dict(edition=self.win.edition, password=self.win.ask_sign("Authorised effective date"))
         try:
-            info = wf.make_effective(self.s, vid, day, print_fn=self.win.print_fn)
+            info = wf.make_effective(self.s, vid, day, print_fn=self.win.print_fn, **sign)
         except wf.WarningRequired as w:
             copies = ", ".join(w.info["open_copies"]) or "none"
             if not dialogs.confirm(self, f"Version {w.info['obsoletes']:02d} will be obsoleted automatically on "
                                          f"{day}. It can no longer be issued.\nOpen copies: {copies}\n\nContinue?"):
                 return
-            info = wf.make_effective(self.s, vid, day, confirm=True, print_fn=self.win.print_fn)
+            info = wf.make_effective(self.s, vid, day, confirm=True, print_fn=self.win.print_fn, **sign)
         if info.get("contingency") in ("printed", "failed"):
             more = " Use 'Contingency master' to print it again." if info["contingency"] == "failed" else ""
             dialogs.info(self, f"Contingency master {info['contingency']}.{more}")
@@ -335,6 +344,122 @@ class DocumentsTab(Tab):
 
 
 ISSUABLE = {"Manufacturing": "BPCR", "QC": "QC format", "QA": "SOP"}
+
+
+def _cell(t, r, c):
+    item = t.item(r, c)
+    return item.text().strip() if item else ""
+
+
+class AuthoriseDialog(QDialog):
+    """Training completion %, and below 100% the reason, pending personnel and a second QA user."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Authorise usage")
+        self.pct, self.reason = QLineEdit(), QLineEdit()
+        self.pct.setPlaceholderText("Training completion %, required")
+        self.reason.setPlaceholderText("Reason, required below 100%")
+        self.people = QTableWidget(0, 4)
+        self.people.setHorizontalHeaderLabels(["Employee ID", "Name", "Department", "Reason for excuse"])
+        self.people.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        add, remove = QPushButton("Add person"), QPushButton("Remove person")
+        add.clicked.connect(lambda: self.people.insertRow(self.people.rowCount()))
+        remove.clicked.connect(lambda: self.people.removeRow(self.people.currentRow()))
+        self.second_user, self.second_pw = QLineEdit(), QLineEdit()
+        self.second_user.setPlaceholderText("Second QA user ID")
+        self.second_pw.setPlaceholderText("Second QA password")
+        self.second_pw.setEchoMode(QLineEdit.Password)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        for w in (self.pct, self.reason, QLabel("Pending personnel (below 100%)"), self.people):
+            lay.addWidget(w)
+        row = QHBoxLayout()
+        row.addWidget(add)
+        row.addWidget(remove)
+        lay.addLayout(row)
+        lay.addWidget(QLabel("Second QA confirmation of the exception"))
+        lay.addWidget(self.second_user)
+        lay.addWidget(self.second_pw)
+        lay.addWidget(bb)
+        self.resize(560, 480)
+
+    def values(self):
+        people = [{"emp_id": _cell(self.people, r, 0), "name": _cell(self.people, r, 1),
+                   "dept": _cell(self.people, r, 2), "reason": _cell(self.people, r, 3)}
+                  for r in range(self.people.rowCount())]
+        people = [p for p in people if any(p.values())]
+        return {"pct": self.pct.text(), "reason": self.reason.text(), "pending": people,
+                "second_user": self.second_user.text().strip(), "second_password": self.second_pw.text()}
+
+
+class TrainingTab(Tab):
+    feature = "sop_training"
+
+    def __init__(self, win):
+        super().__init__(win)
+        lay = QVBoxLayout(self)
+        self.table = make_table(["SOP", "Ver", "Product", "Status", "Training copies", "Training %"])
+        self.issue_btn, self.auth_btn = QPushButton("Issue training copy"), QPushButton("Authorise usage")
+        self.issue_btn.clicked.connect(self.issue_training)
+        self.auth_btn.clicked.connect(self.authorise)
+        row = QHBoxLayout()
+        row.addWidget(self.issue_btn)
+        row.addWidget(self.auth_btn)
+        row.addStretch()
+        self.pending = make_table(["Employee ID", "Name", "Department", "Reason for excuse", "SOP"])
+        self.close_btn = QPushButton("Mark training closed")
+        self.close_btn.clicked.connect(self.close_one)
+        lay.addLayout(row)
+        lay.addWidget(self.table)
+        lay.addWidget(QLabel("<b>Training follow-up</b> (pending personnel)"))
+        lay.addWidget(self.pending)
+        lay.addWidget(self.close_btn)
+
+    def refresh(self):
+        rows = self.conn.execute(
+            "SELECT v.id, d.doc_code, v.version, p.name, v.status, "
+            "(SELECT COUNT(*) FROM sets st JOIN issues i ON i.id=st.issue_id WHERE i.version_id=v.id AND i.kind='Training') tc, "
+            "(SELECT pct FROM training_auth ta WHERE ta.version_id=v.id) pct FROM versions v "
+            "JOIN documents d ON d.id=v.document_id JOIN products p ON p.id=d.product_id "
+            "WHERE d.doc_type='SOP' AND v.status IN ('Approved','Scheduled','Effective') ORDER BY v.id DESC").fetchall()
+        fill(self.table, [(r["doc_code"], f"{r['version']:02d}", r["name"], r["status"], r["tc"],
+                           "" if r["pct"] is None else f"{r['pct']:g}%") for r in rows], [r["id"] for r in rows])
+        pend = wf.pending_training(self.conn)
+        fill(self.pending, [(p["emp_id"], p["name"], p["dept"], p["reason"], f"{p['doc_code']} v{p['version']:02d}")
+                            for p in pend], [p["id"] for p in pend])
+
+    def apply_role(self, role, writable):
+        for b in (self.issue_btn, self.auth_btn, self.close_btn):
+            b.setEnabled(writable and role == "QA")
+
+    @guarded
+    def issue_training(self):
+        vid = selected_id(self.table)
+        n, ok = dialogs.ask_int(self, "Number of training copies", 1, 1, 99)
+        if not ok:
+            return
+        out = wf.issue_training_copy(self.s, vid, n, self.win.print_fn, edition=self.win.edition)
+        dialogs.info(self, f"{out['message']}\nCopies: {', '.join(out['sets'])}")
+        self.win.refresh_all()
+
+    @guarded
+    def authorise(self):
+        vid = selected_id(self.table)
+        dlg = AuthoriseDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.values()
+        r = wf.authorise_usage(self.s, vid, v["pct"], v["reason"], v["pending"], v["second_user"], v["second_password"],
+                               edition=self.win.edition, password=self.win.ask_sign("Authorised usage"))
+        dialogs.info(self, "Usage authorised." + (f" {r['pending']} person(s) are on the follow-up list." if r["exception"] else ""))
+        self.win.refresh_all()
+
+    @guarded
+    def close_one(self):
+        wf.close_pending_training(self.s, selected_id(self.pending))
+        self.win.refresh_all()
 
 
 class IssueTab(Tab):
@@ -372,7 +497,7 @@ class IssueTab(Tab):
         rows = self.conn.execute(
             "SELECT i.id, d.doc_code, v.version, i.sets_requested, i.requested_by, b.batch_no, i.status "
             "FROM issues i JOIN versions v ON v.id=i.version_id JOIN documents d ON d.id=v.document_id "
-            "LEFT JOIN batches b ON b.id=i.batch_id ORDER BY i.id DESC").fetchall()
+            "LEFT JOIN batches b ON b.id=i.batch_id WHERE i.kind='Usage' ORDER BY i.id DESC").fetchall()
         fill(self.table, [(f"IR-{r['id']:04d}", r["doc_code"], f"{r['version']:02d}", r["sets_requested"],
                            r["requested_by"], r["batch_no"], r["status"]) for r in rows], [r["id"] for r in rows])
 
@@ -394,7 +519,8 @@ class IssueTab(Tab):
     def approve(self):
         iid = selected_id(self.table)
         self.win.check_trial_cap(iid)
-        out = wf.approve_issue(self.s, iid, self.win.print_fn)
+        out = wf.approve_issue(self.s, iid, self.win.print_fn, edition=self.win.edition,
+                               password=self.win.ask_sign("Approved issue"))
         dialogs.info(self, f"{out['message']}\nSets: {', '.join(out['sets'])}\n"
                            f"{db.now():%d %b %Y %H:%M}")
         self.win.refresh_all()
@@ -463,7 +589,9 @@ class ReprintTab(Tab):
 
     @guarded
     def approve(self):
-        out = wf.approve_reprint(self.s, selected_id(self.table), self.win.print_fn)
+        rid = selected_id(self.table)
+        out = wf.approve_reprint(self.s, rid, self.win.print_fn, edition=self.win.edition,
+                                 password=self.win.ask_sign("Approved re-print"))
         dialogs.info(self, f"{out['message']}\nSet {out['set_no']} REPRINT {out['copy']}\n{db.now():%d %b %Y %H:%M}")
         self.win.refresh_all()
 
@@ -539,7 +667,8 @@ class ReturnsTab(Tab):
     def receive(self):
         wf.return_set(self.s, self.set.currentText(), self.status.currentText(), self.batch.currentData(),
                       usage_reason=self.reason.currentText(), incident_no=self.incident.text(),
-                      deviation_no=self.deviation.text(), edition=self.win.edition)
+                      deviation_no=self.deviation.text(), edition=self.win.edition,
+                      password=self.win.ask_sign("Received"))
         self.incident.clear()
         self.deviation.clear()
         self.win.refresh_all()
@@ -589,7 +718,8 @@ class DestructionTab(Tab):
     @guarded
     def record(self):
         nos = [self.todo.item(r, 0).text() for r in sorted({i.row() for i in self.todo.selectedIndexes()})]
-        wf.record_destruction(self.s, nos, self.method.currentText(), self.witness.text(), edition=self.win.edition)
+        wf.record_destruction(self.s, nos, self.method.currentText(), self.witness.text(), edition=self.win.edition,
+                              password=self.win.ask_sign("Destruction recorded") if nos else "")
         self.witness.clear()
         dialogs.info(self, f"Destruction recorded for {len(nos)} copy(ies).")
         self.win.refresh_all()
@@ -605,10 +735,11 @@ class RegistersTab(Tab):
         self.usage = make_table(["Batch", "Sets", "Set numbers", "Reasons", "Incidents", "Review"])
         self.retrieval = make_table(["Set", "Document", "Obsolete version", "Days pending"])
         self.audit = make_table(["Time", "User", "Action", "Entity", "Detail"])
+        self.signatures = make_table(["Time", "Signed by", "Meaning", "Record", "Detail"])
         self.verify = QPushButton("Verify audit trail")
         self.verify.clicked.connect(self.check)
         for name, t in (("Issue register", self.issue), ("Batch register", self.batches), ("Batch usage", self.usage),
-                        ("Retrieval list", self.retrieval), ("Audit trail", self.audit)):
+                        ("Retrieval list", self.retrieval), ("Audit trail", self.audit), ("Signatures", self.signatures)):
             self.tabs.addTab(t, name)
         lay.addWidget(self.tabs)
         lay.addWidget(self.verify)
@@ -624,6 +755,9 @@ class RegistersTab(Tab):
         fill(self.retrieval, [(r["set_no"], r["doc_code"], f"{r['version']:02d}", r["days"])
                               for r in wf.pending_ageing(self.conn) if r["version_status"] == "Obsolete"])
         self.retrieval.setColumnHidden(3, not features.has(ed, "reconciliation"))
+        fill(self.signatures, [(r["ts"], f"{r['full_name']} ({r['username']})", r["meaning"], r["entity"], r["detail"])
+                               for r in self.conn.execute("SELECT * FROM signatures ORDER BY id DESC LIMIT 500")])
+        self.tabs.setTabVisible(5, features.has(ed, "esign"))
         fill(self.audit, [tuple(r) for r in self.conn.execute(
             "SELECT ts,user,action,entity,detail FROM audit ORDER BY id DESC LIMIT 500")])
 
@@ -795,9 +929,9 @@ class MainWindow(QMainWindow):
         switch.clicked.connect(self.lock)
         top.addWidget(switch)
         self.tabs = QTabWidget()
-        self.tab_objs = [DashboardTab(self), DocumentsTab(self), IssueTab(self), ReprintTab(self), ReturnsTab(self),
-                         DestructionTab(self), RegistersTab(self), AdminTab(self)]
-        names = ("Dashboard", "Documents", "Issue", "Re-print", "Returns", "Destruction", "Registers", "Admin")
+        self.tab_objs = [DashboardTab(self), DocumentsTab(self), TrainingTab(self), IssueTab(self), ReprintTab(self),
+                         ReturnsTab(self), DestructionTab(self), RegistersTab(self), AdminTab(self)]
+        names = ("Dashboard", "Documents", "Training", "Issue", "Re-print", "Returns", "Destruction", "Registers", "Admin")
         for name, t in zip(names, self.tab_objs):
             self.tabs.addTab(t, name)
         lay.addLayout(top)
@@ -824,6 +958,15 @@ class MainWindow(QMainWindow):
         if ev.type() in (QEvent.MouseButtonPress, QEvent.KeyPress):
             self.idle.start()
         return False
+
+    def ask_sign(self, meaning):
+        """Pro and above: ask for the password at the moment of signing."""
+        if not features.has(self.edition, "esign"):
+            return ""
+        pw, ok = dialogs.ask_password(self, f"Electronic signature: {meaning}\nEnter the password for {self.session.username}")
+        if not ok:
+            raise ValueError("Signature cancelled")
+        return pw
 
     def check_trial_cap(self, issue_id):
         if self.lic.get("state") == "trial":

@@ -32,6 +32,13 @@ class FakeDialogs:
     def ask_text(self, parent, label):
         return "Wrong product", True
 
+    def ask_password(self, parent, label):
+        self.infos.append("SIGN: " + label.splitlines()[0])
+        return PW, True
+
+    def ask_int(self, parent, label, default, low, high):
+        return default, True
+
 
 @pytest.fixture
 def app_env(tmp_path, monkeypatch):
@@ -42,7 +49,7 @@ def app_env(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "dialogs", fake)
     monkeypatch.setattr(QDialog, "exec", lambda self: QDialog.Accepted)
     conn = db.connect(str(tmp_path / "g.db"))
-    for u, r in [("qa1", "QA"), ("qc1", "QC"), ("adm", "Admin")]:
+    for u, r in [("qa1", "QA"), ("qa2", "QA"), ("qc1", "QC"), ("adm", "Admin")]:
         security.add_user(conn, u, u.upper(), r, PW)
     master = tmp_path / "m.pdf"
     c = canvas.Canvas(str(master))
@@ -107,7 +114,8 @@ def test_base_workflow_through_the_screens(app_env):
     if shots:
         os.makedirs(shots, exist_ok=True)
         w.show()
-        for i, name in enumerate(("dashboard", "documents", "issue", "reprint", "returns", "registers", "admin")):
+        for i, name in enumerate(("dashboard", "documents", "training", "issue", "reprint", "returns", "destruction",
+                                 "registers", "admin")):
             w.tabs.setCurrentIndex(i)
             w.grab().save(f"{shots}/{name}.png")
 
@@ -201,3 +209,51 @@ def test_retrieval_and_destruction_screens_in_pro_and_hidden_in_base(app_env):
     assert not w.tabs.isTabVisible(w.tab_objs.index(dest)) and returns.table.isColumnHidden(5)
     with pytest.raises(PermissionError):
         wf.record_destruction(e.sess["qa1"], ["0001/26"], "Shredding", "W. Witness", edition="Base")
+
+
+def test_training_gate_and_signatures_through_the_screens(app_env, monkeypatch):
+    e, w = app_env, app_env.win
+    w.lic = {"state": "active", "writable": True, "edition": "Pro", "days_left": 300, "banner": False}
+    tab = lambda cls: next(x for x in w.tab_objs if isinstance(x, cls))
+    docs, training, regs = tab(ui.DocumentsTab), tab(ui.TrainingTab), tab(ui.RegistersTab)
+    wf.add_product(e.sess["qa1"], "Metformin HCl tablets", "MET")
+    wf.upload_document(e.sess["qc1"], "SOP", "MET", "SOP-QA-014", "CC-1", e.master)
+    w.refresh_all()
+    docs.table.selectRow(0)
+    docs.approve()
+    assert any(m.startswith("SIGN: Electronic signature: Approved") for m in e.fake.infos)
+    docs.table.selectRow(0)
+    docs.effective()  # the training gate stops it
+    assert "Authorise usage" in e.fake.errors[-1]
+    training.table.selectRow(0)
+    training.issue_training()
+    assert "T-0001/26" in e.fake.infos[-1]
+
+    class StubDialog:
+        def __init__(self, parent=None):
+            pass
+
+        def exec(self):
+            return QDialog.Accepted
+
+        def values(self):
+            return {"pct": "92", "reason": "Two analysts on leave", "second_user": "qa2", "second_password": PW,
+                    "pending": [{"emp_id": "E10482", "name": "R. Sharma", "dept": "QC", "reason": "On leave"}]}
+
+    monkeypatch.setattr(ui, "AuthoriseDialog", StubDialog)
+    training.table.selectRow(0)
+    training.authorise()
+    assert "1 person(s)" in e.fake.infos[-1] and training.pending.rowCount() == 1
+    assert training.table.item(0, 5).text() == "92%"
+    docs.table.selectRow(0)
+    docs.effective()
+    assert docs.table.item(0, 4).text() == "Effective"
+    training.pending.selectRow(0)
+    training.close_one()
+    assert training.pending.rowCount() == 0
+    assert regs.signatures.rowCount() >= 4 and not e.fake.errors[1:]
+    shots = os.environ.get("DOCUGATE_SHOTS")
+    if shots:
+        w.show()
+        w.tabs.setCurrentIndex(w.tab_objs.index(training))
+        w.grab().save(f"{shots}/training.png")

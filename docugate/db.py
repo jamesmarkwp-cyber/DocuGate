@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS issues(
   id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES versions(id),
   sets_requested INTEGER NOT NULL, requested_by TEXT NOT NULL, requested_at TEXT NOT NULL,
   batch_id INTEGER REFERENCES batches(id), status TEXT NOT NULL DEFAULT 'Requested',
-  approved_by TEXT, approved_at TEXT, reject_reason TEXT);
+  approved_by TEXT, approved_at TEXT, reject_reason TEXT, kind TEXT NOT NULL DEFAULT 'Usage');
 CREATE TABLE IF NOT EXISTS sets(
   id INTEGER PRIMARY KEY, issue_id INTEGER NOT NULL REFERENCES issues(id),
   set_no TEXT UNIQUE NOT NULL, printed_at TEXT, status TEXT NOT NULL DEFAULT 'Issued',
@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS reprints(
   id INTEGER PRIMARY KEY, set_id INTEGER NOT NULL REFERENCES sets(id), requested_by TEXT NOT NULL,
   requested_at TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'Requested',
   approved_by TEXT, approved_at TEXT, printed_at TEXT, copy_no INTEGER, reject_reason TEXT);
+CREATE TABLE IF NOT EXISTS signatures(
+  id INTEGER PRIMARY KEY, ts TEXT NOT NULL, username TEXT NOT NULL, full_name TEXT NOT NULL,
+  meaning TEXT NOT NULL, entity TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS training_auth(
+  id INTEGER PRIMARY KEY, version_id INTEGER UNIQUE NOT NULL REFERENCES versions(id), pct REAL NOT NULL,
+  reason TEXT NOT NULL DEFAULT '', authorised_by TEXT NOT NULL, authorised_at TEXT NOT NULL, second_by TEXT);
+CREATE TABLE IF NOT EXISTS training_pending(
+  id INTEGER PRIMARY KEY, auth_id INTEGER NOT NULL REFERENCES training_auth(id), emp_id TEXT NOT NULL,
+  name TEXT NOT NULL, dept TEXT NOT NULL, reason TEXT NOT NULL, closed_at TEXT, closed_by TEXT);
 CREATE TABLE IF NOT EXISTS counters(
   name TEXT PRIMARY KEY, period TEXT NOT NULL, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -60,7 +69,7 @@ def now():
     return datetime.now()
 
 
-NEW_COLUMNS = {"sets": {"usage_reason": "TEXT", "incident_no": "TEXT", "deviation_no": "TEXT", "destroyed_at": "TEXT",
+NEW_COLUMNS = {"issues": {"kind": "TEXT NOT NULL DEFAULT 'Usage'"}, "sets": {"usage_reason": "TEXT", "incident_no": "TEXT", "deviation_no": "TEXT", "destroyed_at": "TEXT",
                         "destroyed_by": "TEXT", "destruction_method": "TEXT", "witness": "TEXT"}}
 
 

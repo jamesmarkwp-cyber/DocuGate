@@ -1,4 +1,4 @@
-# DocuGate v0.4 (Base workflow, re-print, retrieval, destruction, reconciliation)
+# DocuGate v0.5 (Base workflow plus Pro: e-signature and SOP training gate)
 
 Controlled document issuance for pharma. Tested engine plus desktop screens (PySide6) for the **Base** workflow.
 
@@ -15,12 +15,16 @@ Controlled document issuance for pharma. Tested engine plus desktop screens (PyS
 ## Run
     pip install -r requirements.txt
     python -m docugate.app                 # starts the application (first run creates the Admin user)
-    python -m pytest -q                    # 31 tests, screens are tested headless
+    python -m pytest -q                    # 37 tests, screens are tested headless
     python tools/make_license.py init                 # once, vendor side
     python tools/make_license.py issue --edition Base --machine <ID> --customer "Acme"
 
 ## Screens
 Login, Dashboard, Documents (upload, approve, make effective with warning, uncontrolled copy), Issue (request, approve and print, reject), Re-print (reason optional in Base, mandatory in Pro, MaxPro and Trial; set number unchanged, copy marked REPRINT n), Returns (batch mapping), Registers (issue, batch, retrieval, audit with integrity check), Admin (products, batch scheme with live preview, users, licence activation). Idle auto-lock and Switch user for the shared PC. Trial: watermark, 25-set cap, banner.
+
+E-signature (Pro and above): approvals, effective date, issue approval, re-print approval, receipt of returns and destruction ask for the user's password at the moment of signing. A wrong password counts towards the lockout and nothing is saved. Each signature stores name, date and time and meaning (Registers, Signatures). Base records the logged-in user and time only.
+
+SOP training (Pro and above): QA issues numbered training copies (T-0001/26) after approval, then authorises usage with a mandatory training completion %. Below 100%: reason, pending personnel (employee ID, name, department, reason for excuse) and a second QA user's confirmation are mandatory. A Pro SOP cannot become effective before usage is authorised. Pending staff stay on a follow-up list until closed. Base has no training gate.
 
 Contingency master: printed automatically when a version becomes effective (also when a scheduled version activates); QA can print it again from Documents.
 
@@ -28,5 +32,5 @@ Contingency master: printed automatically when a version becomes effective (also
 - Windows installer (PyInstaller), review of screens on a real PC with a real printer
 - Printer job confirmation from the Windows spooler (today: hand-over to default printer)
 - .docx to PDF conversion needs LibreOffice or Word on the PC
-- Pro and MaxPro features still to build: e-signature, SOP training gate, numbering builder with several schemes, extra fields, offline registration, review stage, dual signature, network and multi-site
+- Pro and MaxPro features still to build: numbering builder with several schemes, extra fields, offline registration, review stage, dual signature, network and multi-site
 - Scheduled backup

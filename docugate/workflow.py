@@ -2,7 +2,7 @@
 import datetime as dt
 import os
 
-from . import db, features, numbering
+from . import db, features, numbering, security
 from .security import require
 from .stamp import stamp_pdf
 
@@ -32,6 +32,17 @@ def _get(conn, sql, args, what):
 
 def _role_for(doc_type):
     return "Manufacturing" if doc_type == "BPCR" else ("QA" if doc_type == "SOP" else "QC")
+
+
+def _need_sign(s, edition, password):
+    """Pro and above: the password is checked before anything is written."""
+    if features.has(edition, "esign"):
+        security.check_password(s, password)
+
+
+def _sign(s, edition, meaning, entity, detail=""):
+    if features.has(edition, "esign"):
+        security.record_signature(s.conn, s, meaning, entity, detail)
 
 
 def _ts():
@@ -82,17 +93,19 @@ def upload_document(s, doc_type, product_code, doc_code, cc_no, file_path, stage
     return vid
 
 
-def approve_version(s, version_id):
+def approve_version(s, version_id, edition="Base", password=""):
     require(s, "QA")
     v = _get(s.conn, "SELECT * FROM versions WHERE id=?", (version_id,), "Version")
     if v["status"] != "Draft":
         raise ValueError("Only a draft version can be approved")
     if v["uploaded_by"] == s.username:
         raise PermissionError("The uploader cannot approve their own document")
+    _need_sign(s, edition, password)
     with db.tx(s.conn):
         s.conn.execute("UPDATE versions SET status='Approved', approved_by=?, approved_at=? WHERE id=?",
                        (s.username, _ts(), version_id))
         db.audit(s.conn, s.username, "APPROVE_VERSION", f"version:{version_id}")
+        _sign(s, edition, "Approved", f"version:{version_id}")
 
 
 def _open_copies(conn, version_id):
@@ -111,7 +124,7 @@ def _activate(conn, user, v, eff_date):
     db.audit(conn, user, "EFFECTIVE", f"version:{v['id']}", eff_date)
 
 
-def make_effective(s, version_id, effective_date, confirm=False, today=None, print_fn=None):
+def make_effective(s, version_id, effective_date, confirm=False, today=None, print_fn=None, edition="Base", password=""):
     """QA sets the effective date. The old version is obsoleted automatically, but only
     after the warning (WarningRequired) has been confirmed."""
     require(s, "QA")
@@ -119,14 +132,21 @@ def make_effective(s, version_id, effective_date, confirm=False, today=None, pri
     v = _get(conn, "SELECT * FROM versions WHERE id=?", (version_id,), "Version")
     if v["status"] != "Approved":
         raise ValueError("Only an approved version can be made effective")
+    if features.has(edition, "sop_training") and conn.execute(
+            "SELECT 1 FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=? AND d.doc_type='SOP'",
+            (version_id,)).fetchone() and not conn.execute(
+            "SELECT 1 FROM training_auth WHERE version_id=?", (version_id,)).fetchone():
+        raise ValueError("Authorise usage (training) before making this SOP effective")
     prev = conn.execute("SELECT id,version FROM versions WHERE document_id=? AND status='Effective'",
                         (v["document_id"],)).fetchone()
     info = {"obsoletes": prev["version"] if prev else None,
             "open_copies": _open_copies(conn, prev["id"]) if prev else []}
     if prev and not confirm:
         raise WarningRequired(info)
+    _need_sign(s, edition, password)
     with db.tx(conn):
         conn.execute("UPDATE versions SET effective_date=? WHERE id=?", (effective_date.isoformat(), version_id))
+        _sign(s, edition, "Authorised effective date", f"version:{version_id}", effective_date.isoformat())
         if effective_date <= today:
             _activate(conn, s.username, v, effective_date.isoformat())
             info["status"] = "Effective"
@@ -223,7 +243,7 @@ def reject_issue(s, issue_id, reason):
         db.audit(s.conn, s.username, "REJECT_ISSUE", f"issue:{issue_id}", reason.strip())
 
 
-def approve_issue(s, issue_id, print_fn):
+def approve_issue(s, issue_id, print_fn, edition="Base", password=""):
     """QA approves. Set numbers are assigned, then each set is printed with date and time.
     print_fn(set_no, header, master_path) -> bool. 'Print successful' only if every print is True."""
     require(s, "QA")
@@ -237,6 +257,7 @@ def approve_issue(s, issue_id, print_fn):
         raise PermissionError("The requester cannot approve their own request")
     if i["vstatus"] != "Effective":
         raise ValueError("This version is no longer effective")
+    _need_sign(s, edition, password)
     today, nos = db.now().date(), []
     with db.tx(conn):
         for _ in range(i["sets_requested"]):
@@ -246,6 +267,7 @@ def approve_issue(s, issue_id, print_fn):
         conn.execute("UPDATE issues SET status='Approved', approved_by=?, approved_at=? WHERE id=?",
                      (s.username, _ts(), issue_id))
         db.audit(conn, s.username, "APPROVE_ISSUE", f"issue:{issue_id}", ",".join(nos))
+        _sign(s, edition, "Approved issue", f"issue:{issue_id}", ",".join(nos))
     failed = 0
     for no in nos:
         t = db.now()
@@ -303,7 +325,7 @@ def _reprint_row(conn, reprint_id):
                 "JOIN documents d ON d.id=v.document_id WHERE rp.id=?", (reprint_id,), "Re-print request")
 
 
-def approve_reprint(s, reprint_id, print_fn):
+def approve_reprint(s, reprint_id, print_fn, edition="Base", password=""):
     """QA approves and prints. The set number stays the same; the copy is marked REPRINT n
     with date and time. A failed print can be retried by approving again."""
     require(s, "QA")
@@ -315,6 +337,7 @@ def approve_reprint(s, reprint_id, print_fn):
         raise PermissionError("The requester cannot approve their own request")
     if r["vstatus"] != "Effective":
         raise ValueError("This version is no longer effective")
+    _need_sign(s, edition, password)
     n = conn.execute("SELECT COUNT(*)+1 FROM reprints WHERE set_id=? AND status='Printed'", (r["sid"],)).fetchone()[0]
     t = db.now()
     header = f"{r['doc_code']} v{r['version']:02d} | Set No: {r['set_no']} | REPRINT {n} | Printed: {t:%d %b %Y %H:%M}"
@@ -324,6 +347,7 @@ def approve_reprint(s, reprint_id, print_fn):
         ok = False
     stamp_t = t.strftime("%Y-%m-%d %H:%M:%S")
     with db.tx(conn):
+        _sign(s, edition, "Approved re-print", r["set_no"], f"reprint {n}")
         if ok:
             conn.execute("UPDATE reprints SET status='Printed', approved_by=?, approved_at=?, printed_at=?, copy_no=? "
                          "WHERE id=?", (s.username, _ts(), stamp_t, n, reprint_id))
@@ -350,7 +374,7 @@ def reject_reprint(s, reprint_id, reason):
 
 
 # ---- return and batch mapping ----------------------------------------------
-def return_set(s, set_no, status, batch_no=None, usage_reason="", incident_no="", deviation_no="", edition="Base"):
+def return_set(s, set_no, status, batch_no=None, usage_reason="", incident_no="", deviation_no="", edition="Base", password=""):
     require(s, "QA")
     if status not in SET_STATUSES:
         raise ValueError(f"Status must be one of {SET_STATUSES}")
@@ -384,6 +408,7 @@ def return_set(s, set_no, status, batch_no=None, usage_reason="", incident_no=""
         usage_reason = ""
     if status == "Lost or damaged" and features.has(edition, "incident_link") and not deviation_no:
         raise ValueError("A deviation number is required for a lost or damaged set")
+    _need_sign(s, edition, password)
     with db.tx(s.conn):
         s.conn.execute("UPDATE sets SET status=?, batch_no=?, returned_at=?, received_by=?, usage_reason=?, "
                        "incident_no=?, deviation_no=? WHERE set_no=?",
@@ -392,6 +417,7 @@ def return_set(s, set_no, status, batch_no=None, usage_reason="", incident_no=""
         db.audit(s.conn, s.username, "RETURN_SET", set_no,
                  f"{status} batch={batch_no} reason={usage_reason or '-'} incident={incident_no or '-'} "
                  f"deviation={deviation_no or '-'}")
+        _sign(s, edition, "Received", set_no, status)
 
 
 def retrieve_set(s, set_no):
@@ -409,7 +435,7 @@ def retrieve_set(s, set_no):
         db.audit(s.conn, s.username, "RETRIEVE_SET", set_no)
 
 
-def record_destruction(s, set_nos, method, witness, edition="Base"):
+def record_destruction(s, set_nos, method, witness, edition="Base", password=""):
     """Destroy retrieved copies and blank returned sets, with a witness."""
     require(s, "QA")
     if not features.has(edition, "destruction"):
@@ -427,11 +453,135 @@ def record_destruction(s, set_nos, method, witness, edition="Base"):
         row = _get(s.conn, "SELECT status FROM sets WHERE set_no=?", (no,), "Set")
         if row["status"] not in ("Retrieved", "Unused"):
             raise ValueError(f"Set {no} is {row['status']} and cannot be destroyed")
+    _need_sign(s, edition, password)
     with db.tx(s.conn):
         for no in set_nos:
             s.conn.execute("UPDATE sets SET status='Destroyed', destroyed_at=?, destroyed_by=?, "
                            "destruction_method=?, witness=? WHERE set_no=?", (_ts(), s.username, method, witness, no))
             db.audit(s.conn, s.username, "DESTROY_SET", no, f"{method}, witness {witness}")
+        _sign(s, edition, "Destruction recorded", ", ".join(set_nos), f"{method}, witness {witness}")
+
+
+# ---- SOP training ------------------------------------------------------------
+def _sop_version(conn, version_id):
+    v = _get(conn, "SELECT v.id, v.status, v.version, v.file_path, d.doc_type, d.doc_code FROM versions v "
+             "JOIN documents d ON d.id=v.document_id WHERE v.id=?", (version_id,), "Version")
+    if v["doc_type"] != "SOP":
+        raise ValueError("This applies to SOPs only")
+    return v
+
+
+def issue_training_copy(s, version_id, copies, print_fn, edition="Base"):
+    """After approval and before the SOP is effective, QA issues numbered training copies."""
+    require(s, "QA")
+    if not features.has(edition, "sop_training"):
+        raise PermissionError("Training copies are not part of this edition")
+    v = _sop_version(s.conn, version_id)
+    if v["status"] != "Approved":
+        raise ValueError("Issue training copies after approval and before the SOP is effective")
+    if not 1 <= int(copies) <= 99:
+        raise ValueError("Number of copies must be 1 to 99")
+    today, nos = db.now().date(), []
+    with db.tx(s.conn):
+        iid = s.conn.execute(
+            "INSERT INTO issues(version_id,sets_requested,requested_by,requested_at,status,approved_by,approved_at,kind) "
+            "VALUES(?,?,?,?,'Approved',?,?,'Training')",
+            (version_id, int(copies), s.username, _ts(), s.username, _ts())).lastrowid
+        for _ in range(int(copies)):
+            no = numbering.next_training_no(s.conn, today)
+            s.conn.execute("INSERT INTO sets(issue_id,set_no) VALUES(?,?)", (iid, no))
+            nos.append(no)
+        db.audit(s.conn, s.username, "ISSUE_TRAINING_COPY", f"issue:{iid}", ",".join(nos))
+    failed = 0
+    for no in nos:
+        t = db.now()
+        header = f"TRAINING COPY | {v['doc_code']} v{v['version']:02d} | {no} | Printed: {t:%d %b %Y %H:%M}"
+        try:
+            ok = bool(print_fn(no, header, v["file_path"]))
+        except Exception:
+            ok = False
+        with db.tx(s.conn):
+            if ok:
+                s.conn.execute("UPDATE sets SET printed_at=? WHERE set_no=?", (t.strftime("%Y-%m-%d %H:%M:%S"), no))
+                db.audit(s.conn, s.username, "PRINT", no, header)
+            else:
+                failed += 1
+                s.conn.execute("UPDATE sets SET status='PrintFailed' WHERE set_no=?", (no,))
+                db.audit(s.conn, s.username, "PRINT_FAILED", no)
+    with db.tx(s.conn):
+        s.conn.execute("UPDATE issues SET status=? WHERE id=?", ("Printed" if not failed else "PartlyPrinted", iid))
+    return {"sets": nos, "failed": failed,
+            "message": "Print successful" if not failed else f"Print failed for {failed} set(s)"}
+
+
+def authorise_usage(s, version_id, completion_pct, reason="", pending=(), second_user="", second_password="",
+                    edition="Base", password=""):
+    """QA authorises usage of a trained SOP. Training completion % is mandatory. Below 100%, the reason,
+    the pending personnel and a second QA e-signature are mandatory."""
+    require(s, "QA")
+    conn = s.conn
+    if not features.has(edition, "sop_training"):
+        raise PermissionError("The training gate is not part of this edition")
+    v = _sop_version(conn, version_id)
+    if v["status"] != "Approved":
+        raise ValueError("Authorise usage after approval and before the SOP is effective")
+    if conn.execute("SELECT 1 FROM training_auth WHERE version_id=?", (version_id,)).fetchone():
+        raise ValueError("Usage is already authorised for this version")
+    try:
+        pct = float(str(completion_pct).strip())
+    except ValueError:
+        raise ValueError("Training completion % is mandatory") from None
+    if not 0 <= pct <= 100:
+        raise ValueError("Training completion must be between 0 and 100")
+    exception, clean, second = pct < 100, [], None
+    if exception:
+        if not reason.strip():
+            raise ValueError("A reason is required when training is below 100%")
+        if not pending:
+            raise ValueError("List the pending personnel")
+        for p in pending:
+            row = {k: str(p.get(k, "")).strip() for k in ("emp_id", "name", "dept", "reason")}
+            if not all(row.values()):
+                raise ValueError("Employee ID, name, department and reason for excuse are mandatory for every person")
+            clean.append(row)
+        if not second_user or second_user == s.username:
+            raise PermissionError("A second QA user must confirm the training exception")
+        second = security.verify_user(conn, second_user, second_password)
+        if second["role"] != "QA":
+            raise PermissionError("The second signer must be a QA user")
+    _need_sign(s, edition, password)
+    with db.tx(conn):
+        aid = conn.execute("INSERT INTO training_auth(version_id,pct,reason,authorised_by,authorised_at,second_by) "
+                           "VALUES(?,?,?,?,?,?)", (version_id, pct, reason.strip(), s.username, _ts(),
+                                                    second["username"] if second else None)).lastrowid
+        for p in clean:
+            conn.execute("INSERT INTO training_pending(auth_id,emp_id,name,dept,reason) VALUES(?,?,?,?,?)",
+                         (aid, p["emp_id"], p["name"], p["dept"], p["reason"]))
+        db.audit(conn, s.username, "AUTHORISE_USAGE", f"version:{version_id}",
+                 f"training {pct:g}%" + (f", {len(clean)} pending, second QA {second['username']}" if second else ""))
+        _sign(s, edition, "Authorised usage", f"version:{version_id}", f"training {pct:g}%")
+        if second:
+            security.record_signature(conn, security.Session(conn, second["username"], second["full_name"], second["role"]),
+                                      "Confirmed training exception", f"version:{version_id}", reason.strip())
+    return {"authorisation_id": aid, "exception": exception, "pending": len(clean)}
+
+
+def pending_training(conn):
+    """Staff still to be trained, until closed."""
+    return [dict(r) for r in conn.execute(
+        "SELECT tp.id, tp.emp_id, tp.name, tp.dept, tp.reason, d.doc_code, v.version FROM training_pending tp "
+        "JOIN training_auth ta ON ta.id=tp.auth_id JOIN versions v ON v.id=ta.version_id "
+        "JOIN documents d ON d.id=v.document_id WHERE tp.closed_at IS NULL ORDER BY tp.id")]
+
+
+def close_pending_training(s, pending_id):
+    require(s, "QA")
+    r = _get(s.conn, "SELECT emp_id, closed_at FROM training_pending WHERE id=?", (pending_id,), "Pending person")
+    if r["closed_at"]:
+        raise ValueError("Training is already closed for this person")
+    with db.tx(s.conn):
+        s.conn.execute("UPDATE training_pending SET closed_at=?, closed_by=? WHERE id=?", (_ts(), s.username, pending_id))
+        db.audit(s.conn, s.username, "CLOSE_TRAINING", r["emp_id"], f"pending {pending_id}")
 
 
 def reconciliation(conn):

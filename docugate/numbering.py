@@ -22,6 +22,11 @@ def next_set_no(conn, today):
     return f"{_bump(conn, 'set', str(today.year)):04d}/{today:%y}"
 
 
+def next_training_no(conn, today):
+    """Training copies of SOPs: T-0001/26, restarting each year."""
+    return f"T-{_bump(conn, 'training', str(today.year)):04d}/{today:%y}"
+
+
 def get_scheme(conn):
     r = conn.execute("SELECT value FROM settings WHERE key='batch_scheme'").fetchone()
     return json.loads(r["value"]) if r else dict(DEFAULT_SCHEME)
