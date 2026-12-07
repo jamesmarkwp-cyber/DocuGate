@@ -2,7 +2,7 @@
 import datetime as dt
 import os
 
-from . import db, features, numbering, security
+from . import db, features, fields, numbering, security
 from .security import require
 from .stamp import stamp_pdf
 
@@ -65,7 +65,7 @@ def list_products(conn):
 
 
 # ---- upload, approve, effective -------------------------------------------
-def upload_document(s, doc_type, product_code, doc_code, cc_no, file_path, stage=""):
+def upload_document(s, doc_type, product_code, doc_code, cc_no, file_path, stage="", extras=None, scheme_name=None):
     require(s, "QA", "QC", "Manufacturing")
     if doc_type not in DOC_TYPES:
         raise ValueError(f"Document type must be one of {DOC_TYPES}")
@@ -77,18 +77,29 @@ def upload_document(s, doc_type, product_code, doc_code, cc_no, file_path, stage
     p = conn.execute("SELECT id FROM products WHERE code=? AND active=1", (product_code.upper(),)).fetchone()
     if p is None:
         raise ValueError("Product is not in the master. QA must add it first")
+    clean = fields.validate(conn, "Upload", doc_type, product_code, extras)
+    if scheme_name:
+        if doc_type != "BPCR":
+            raise ValueError("Batch numbering schemes apply to BPCR documents only")
+        if numbering.load_scheme_by_name(conn, scheme_name) is None:
+            raise ValueError(f"No active numbering scheme called '{scheme_name}'")
     with db.tx(conn):
-        d = conn.execute("SELECT id,doc_type,product_id FROM documents WHERE doc_code=?", (doc_code,)).fetchone()
+        d = conn.execute("SELECT id,doc_type,product_id,scheme_name FROM documents WHERE doc_code=?", (doc_code,)).fetchone()
         if d is None:
-            doc_id = conn.execute("INSERT INTO documents(doc_type,doc_code,product_id,stage) VALUES(?,?,?,?)",
-                                  (doc_type, doc_code, p["id"], stage)).lastrowid
+            doc_id = conn.execute("INSERT INTO documents(doc_type,doc_code,product_id,stage,scheme_name) VALUES(?,?,?,?,?)",
+                                  (doc_type, doc_code, p["id"], stage, scheme_name or None)).lastrowid
         else:
             if d["doc_type"] != doc_type or d["product_id"] != p["id"]:
                 raise ValueError("Document code already exists for another product or type")
+            if scheme_name and d["scheme_name"] and scheme_name != d["scheme_name"]:
+                raise ValueError(f"This document already uses the '{d['scheme_name']}' numbering scheme")
+            if scheme_name and not d["scheme_name"]:
+                conn.execute("UPDATE documents SET scheme_name=? WHERE id=?", (scheme_name, d["id"]))
             doc_id = d["id"]
         ver = conn.execute("SELECT COALESCE(MAX(version),0)+1 n FROM versions WHERE document_id=?", (doc_id,)).fetchone()["n"]
         vid = conn.execute("INSERT INTO versions(document_id,version,cc_no,file_path,uploaded_by) VALUES(?,?,?,?,?)",
                            (doc_id, ver, cc_no.strip(), file_path, s.username)).lastrowid
+        fields.store_values(conn, "Upload", vid, clean)
         db.audit(conn, s.username, "UPLOAD", f"version:{vid}", f"{doc_code} v{ver:02d} {cc_no}")
     return vid
 
@@ -208,9 +219,9 @@ def retrieval_list(s, version_id):
 
 
 # ---- issue request, approval, print ----------------------------------------
-def request_issue(s, version_id, sets):
+def request_issue(s, version_id, sets, extras=None):
     conn = s.conn
-    v = _get(conn, "SELECT v.id,v.status,d.doc_type,p.code pcode,p.id pid FROM versions v "
+    v = _get(conn, "SELECT v.id,v.status,d.doc_type,d.scheme_name,p.code pcode,p.id pid FROM versions v "
              "JOIN documents d ON d.id=v.document_id JOIN products p ON p.id=d.product_id WHERE v.id=?",
              (version_id,), "Version")
     if v["status"] != "Effective":
@@ -218,12 +229,20 @@ def request_issue(s, version_id, sets):
     require(s, _role_for(v["doc_type"]))
     if not 1 <= int(sets) <= 99:
         raise ValueError("Number of sets must be 1 to 99")
+    clean = fields.validate(conn, "Indent", v["doc_type"], v["pcode"], extras)
     with db.tx(conn):
         batch_no = batch_id = None
         if v["doc_type"] == "BPCR":
-            batch_no, batch_id = numbering.reserve_batch(conn, v["pcode"], db.now().date(), v["pid"])
+            named = numbering.load_scheme_by_name(conn, v["scheme_name"]) if v["scheme_name"] else None
+            if named:
+                batch_no, batch_id = numbering.reserve_batch(conn, v["pcode"], db.now().date(), v["pid"],
+                                                             scheme=named[1], key=f"scheme:{v['scheme_name']}",
+                                                             scheme_id=named[0])
+            else:
+                batch_no, batch_id = numbering.reserve_batch(conn, v["pcode"], db.now().date(), v["pid"])
         iid = conn.execute("INSERT INTO issues(version_id,sets_requested,requested_by,requested_at,batch_id) "
                            "VALUES(?,?,?,?,?)", (version_id, int(sets), s.username, _ts(), batch_id)).lastrowid
+        fields.store_values(conn, "Indent", iid, clean)
         db.audit(conn, s.username, "REQUEST_ISSUE", f"issue:{iid}", f"{sets} set(s) batch={batch_no}")
     return {"issue_id": iid, "batch_no": batch_no}
 

@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS products(
   active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS documents(
   id INTEGER PRIMARY KEY, doc_type TEXT NOT NULL, doc_code TEXT UNIQUE NOT NULL,
-  product_id INTEGER NOT NULL REFERENCES products(id), stage TEXT);
+  product_id INTEGER NOT NULL REFERENCES products(id), stage TEXT, scheme_name TEXT);
 CREATE TABLE IF NOT EXISTS versions(
   id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES documents(id),
   version INTEGER NOT NULL, cc_no TEXT NOT NULL, file_path TEXT NOT NULL,
@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS versions(
   UNIQUE(document_id, version));
 CREATE TABLE IF NOT EXISTS batches(
   id INTEGER PRIMARY KEY, batch_no TEXT UNIQUE NOT NULL, status TEXT NOT NULL,
-  product_id INTEGER, void_reason TEXT);
+  product_id INTEGER, void_reason TEXT, scheme_id INTEGER);
 CREATE TABLE IF NOT EXISTS issues(
   id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES versions(id),
   sets_requested INTEGER NOT NULL, requested_by TEXT NOT NULL, requested_at TEXT NOT NULL,
@@ -51,6 +51,25 @@ CREATE TABLE IF NOT EXISTS training_auth(
 CREATE TABLE IF NOT EXISTS training_pending(
   id INTEGER PRIMARY KEY, auth_id INTEGER NOT NULL REFERENCES training_auth(id), emp_id TEXT NOT NULL,
   name TEXT NOT NULL, dept TEXT NOT NULL, reason TEXT NOT NULL, closed_at TEXT, closed_by TEXT);
+CREATE TABLE IF NOT EXISTS offline_sets(
+  id INTEGER PRIMARY KEY, set_id INTEGER UNIQUE NOT NULL REFERENCES sets(id), offline_no TEXT UNIQUE NOT NULL,
+  issued_to TEXT NOT NULL, dept TEXT NOT NULL, issued_at TEXT NOT NULL, entered_at TEXT NOT NULL,
+  entered_by TEXT NOT NULL, downtime_ref TEXT NOT NULL, late INTEGER NOT NULL DEFAULT 0,
+  verified_by TEXT, verified_at TEXT);
+CREATE TABLE IF NOT EXISTS offline_voids(
+  offline_no TEXT PRIMARY KEY, reason TEXT NOT NULL, voided_by TEXT NOT NULL, voided_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS custom_fields(
+  id INTEGER PRIMARY KEY, form TEXT NOT NULL, label TEXT NOT NULL, ftype TEXT NOT NULL, choices TEXT NOT NULL DEFAULT '',
+  mandatory INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, cond_kind TEXT NOT NULL DEFAULT '',
+  cond_value TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(form, label));
+CREATE TABLE IF NOT EXISTS custom_values(
+  id INTEGER PRIMARY KEY, form TEXT NOT NULL, entity_id INTEGER NOT NULL,
+  field_id INTEGER NOT NULL REFERENCES custom_fields(id), value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS numbering_schemes(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL, prefix TEXT NOT NULL DEFAULT '',
+  site TEXT NOT NULL DEFAULT '', use_product_code INTEGER NOT NULL, year TEXT NOT NULL DEFAULT '',
+  month INTEGER NOT NULL DEFAULT 0, sep TEXT NOT NULL DEFAULT '-', pad INTEGER NOT NULL, reset TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'Active', created_by TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(name, version));
 CREATE TABLE IF NOT EXISTS counters(
   name TEXT PRIMARY KEY, period TEXT NOT NULL, value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -69,7 +88,8 @@ def now():
     return datetime.now()
 
 
-NEW_COLUMNS = {"issues": {"kind": "TEXT NOT NULL DEFAULT 'Usage'"}, "sets": {"usage_reason": "TEXT", "incident_no": "TEXT", "deviation_no": "TEXT", "destroyed_at": "TEXT",
+NEW_COLUMNS = {"documents": {"scheme_name": "TEXT"}, "batches": {"scheme_id": "INTEGER"},
+               "issues": {"kind": "TEXT NOT NULL DEFAULT 'Usage'"}, "sets": {"usage_reason": "TEXT", "incident_no": "TEXT", "deviation_no": "TEXT", "destroyed_at": "TEXT",
                         "destroyed_by": "TEXT", "destruction_method": "TEXT", "witness": "TEXT"}}
 
 

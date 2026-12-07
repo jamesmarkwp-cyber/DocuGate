@@ -6,7 +6,7 @@ PRO = (BASE - {"approve_user_id"}) | {
     "esign", "review_stage", "sop_training", "numbering_builder", "custom_fields",
     "usage_reason", "incident_link", "reconciliation", "destruction", "offline_registration",
     "scheduled_backup", "audit_export", "full_reports", "masters_approval", "roles_editor", "reprint_reason_mandatory"}
-MAXPRO = PRO | {"dual_sign", "ad_login", "network", "multisite", "qms_integration",
+MAXPRO = PRO | {"conditional_fields", "dual_sign", "ad_login", "network", "multisite", "qms_integration",
                 "analytics", "backup_verify", "site_numbering"}
 EDITIONS = {"Base": BASE, "Pro": PRO, "MaxPro": MAXPRO, "Trial": MAXPRO}
 

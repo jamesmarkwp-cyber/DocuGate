@@ -5,7 +5,7 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import db
+from . import db, features
 
 ROLES = ("Admin", "QA", "QC", "Manufacturing")
 MAX_FAILED = 5
@@ -105,3 +105,14 @@ def record_signature(conn, s, meaning, entity, detail=""):
 
 def signature_text(row):
     return f"Electronically signed by {row['full_name']} ({row['username']}) on {row['ts']}. Meaning: {row['meaning']}"
+
+
+def need_sign(s, edition, password):
+    """Pro and above: check the password before anything is written."""
+    if features.has(edition, "esign"):
+        check_password(s, password)
+
+
+def sign(s, edition, meaning, entity, detail=""):
+    if features.has(edition, "esign"):
+        record_signature(s.conn, s, meaning, entity, detail)

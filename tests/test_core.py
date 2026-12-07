@@ -555,3 +555,247 @@ def test_full_training_needs_no_second_signature_and_training_copies_are_reconci
     qc = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-3")
     with pytest.raises(ValueError, match="SOPs only"):
         wf.authorise_usage(env.qa1, qc, 100, **pro)
+
+
+# ---------------------------------------------------------------- phase 5: offline registration
+from docugate import offline  # noqa: E402
+
+
+def test_offline_registration_rules(env):
+    pro = dict(edition="Pro", password=PW)
+    v = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-1")
+    issued = dt.datetime(2026, 12, 3, 9, 15)
+    args = (env.qa1, "off-0001/26", v, "A. Kumar", "QC", issued, "DT-2026-007")
+    with pytest.raises(PermissionError, match="not part of this edition"):
+        offline.register_offline_set(*args, edition="Base")
+    with pytest.raises(PermissionError, match="wrong password"):
+        offline.register_offline_set(*args, edition="Pro")
+    for bad, msg in (("OFF-1/26", "look like"), ("OFF-0000/26", "look like"), ("B-0001/26", "look like"),
+                     ("OFF-0001/27", "year in the number")):
+        with pytest.raises(ValueError, match=msg):
+            offline.register_offline_set(env.qa1, bad, v, "A. Kumar", "QC", issued, "DT-1", **pro)
+    for who, dept, ref in (("", "QC", "DT"), ("A", "", "DT"), ("A", "QC", " ")):
+        with pytest.raises(ValueError, match="mandatory"):
+            offline.register_offline_set(env.qa1, "OFF-0001/26", v, who, dept, issued, ref, **pro)
+    with pytest.raises(ValueError, match="future"):
+        offline.register_offline_set(env.qa1, "OFF-0001/26", v, "A", "QC", dt.datetime(2026, 12, 3, 11, 0), "DT", **pro)
+    with pytest.raises(ValueError, match="not effective"):
+        offline.register_offline_set(env.qa1, "OFF-0001/26", v, "A", "QC", dt.datetime(2026, 12, 2, 9, 0), "DT", **pro)
+    with pytest.raises(PermissionError):
+        offline.register_offline_set(env.qc1, "OFF-0001/26", v, "A", "QC", issued, "DT", **pro)  # QA only
+    r = offline.register_offline_set(*args, **pro)
+    assert r == {"offline_no": "OFF-0001/26", "late": False}
+    with pytest.raises(ValueError, match="already registered"):
+        offline.register_offline_set(*args, **pro)
+    row = offline.offline_register(env.conn)[0]
+    assert (row["issued_at"], row["entered_by"], row["status"]) == ("2026-12-03 09:15:00", "qa1", "Issued")
+    assert env.conn.execute("SELECT meaning FROM signatures").fetchone()[0] == "Registered offline issue"
+    # an offline set takes part in normal returns and reconciliation
+    assert wf.reconciliation(env.conn)[0]["pending"] == 1
+    wf.return_set(env.qa1, "OFF-0001/26", "Unused", **pro)
+    assert wf.reconciliation(env.conn)[0]["awaiting"] == 1
+    assert db.verify_audit(env.conn)[0]
+
+
+def test_offline_late_entry_gaps_and_voids(env):
+    pro = dict(edition="Pro", password=PW)
+    v = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-1", day=dt.date(2026, 11, 28))
+    env.clock.d = dt.datetime(2026, 12, 3, 10, 42)
+    assert offline.register_offline_set(env.qa1, "OFF-0001/26", v, "A", "QC", dt.datetime(2026, 12, 1, 8, 0), "DT-1", **pro)["late"]
+    assert not offline.register_offline_set(env.qa1, "OFF-0003/26", v, "A", "QC", dt.datetime(2026, 12, 3, 8, 0), "DT-1", **pro)["late"]
+    assert offline.offline_gaps(env.conn) == ["OFF-0002/26"]
+    with pytest.raises(ValueError, match="reason"):
+        offline.void_offline_number(env.qa1, "OFF-0002/26", " ", edition="Pro")
+    with pytest.raises(ValueError, match="registered"):
+        offline.void_offline_number(env.qa1, "OFF-0003/26", "x", edition="Pro")
+    with pytest.raises(PermissionError):
+        offline.void_offline_number(env.qa1, "OFF-0002/26", "Spoiled", edition="Base")
+    offline.void_offline_number(env.qa1, "OFF-0002/26", "Spoiled in the copier", edition="Pro")
+    assert offline.offline_gaps(env.conn) == []
+    with pytest.raises(ValueError, match="accounted for as unused"):
+        offline.register_offline_set(env.qa1, "OFF-0002/26", v, "A", "QC", dt.datetime(2026, 12, 3, 8, 0), "DT", **pro)
+    # late threshold is set by Admin
+    with pytest.raises(PermissionError):
+        offline.set_late_hours(env.qa1, 72)
+    offline.set_late_hours(env.adm, 72)
+    assert not offline.register_offline_set(env.qa1, "OFF-0004/26", v, "A", "QC", dt.datetime(2026, 12, 1, 8, 0), "DT", **pro)["late"]
+
+
+def test_offline_copy_of_a_version_that_was_effective_at_the_time(env):
+    pro = dict(edition="Pro", password=PW)
+    v1 = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-1", day=dt.date(2026, 12, 1))
+    v2 = wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-2", env.master)
+    wf.approve_version(env.qa1, v2)
+    wf.make_effective(env.qa1, v2, dt.date(2026, 12, 5), confirm=True, today=dt.date(2026, 12, 5))
+    env.clock.d = dt.datetime(2026, 12, 10, 9, 0)
+    offline.register_offline_set(env.qa1, "OFF-0001/26", v1, "A", "QC", dt.datetime(2026, 12, 3, 8, 0), "DT", **pro)
+    with pytest.raises(ValueError, match="not effective"):
+        offline.register_offline_set(env.qa1, "OFF-0002/26", v1, "A", "QC", dt.datetime(2026, 12, 7, 8, 0), "DT", **pro)
+    offline.register_offline_set(env.qa1, "OFF-0002/26", v2, "A", "QC", dt.datetime(2026, 12, 7, 8, 0), "DT", **pro)
+
+
+def test_offline_dual_verification_in_maxpro(env):
+    v = effective(env, env.qc1, "QC format", "QC-FRM-118", "CC-1")
+    mx = dict(edition="MaxPro", password=PW)
+    offline.register_offline_set(env.qa1, "OFF-0001/26", v, "A", "QC", dt.datetime(2026, 12, 3, 8, 0), "DT", **mx)
+    with pytest.raises(PermissionError, match="not part of this edition"):
+        offline.verify_offline_set(env.qa2, "OFF-0001/26", edition="Pro", password=PW)
+    with pytest.raises(PermissionError, match="cannot verify"):
+        offline.verify_offline_set(env.qa1, "OFF-0001/26", **mx)
+    with pytest.raises(PermissionError, match="wrong password"):
+        offline.verify_offline_set(env.qa2, "OFF-0001/26", edition="MaxPro", password="bad")
+    offline.verify_offline_set(env.qa2, "OFF-0001/26", **mx)
+    assert offline.offline_register(env.conn)[0]["verified_by"] == "qa2"
+    with pytest.raises(ValueError, match="already verified"):
+        offline.verify_offline_set(env.qa2, "OFF-0001/26", **mx)
+
+
+# ---------------------------------------------------------------- phase 6: extra fields and numbering schemes
+from docugate import fields, schemes  # noqa: E402
+
+
+def test_extra_fields_rules_by_edition(env):
+    pro = dict(edition="Pro", password=PW)
+    with pytest.raises(PermissionError, match="not part of this edition"):
+        fields.define_field(env.qa1, "Upload", "Pack style", "choice", "Blister,Bottle")
+    with pytest.raises(PermissionError, match="wrong password"):
+        fields.define_field(env.qa1, "Upload", "Pack style", "choice", "Blister,Bottle", edition="Pro")
+    with pytest.raises(PermissionError):
+        fields.define_field(env.qc1, "Upload", "Pack style", "choice", "Blister,Bottle", **pro)  # QA only
+    for args, msg in ((("Upload", "", "text"), "label"), (("Upload", "X", "money"), "Type"), (("Other", "X", "text"), "Form"),
+                      (("Upload", "Pack", "choice", "OnlyOne"), "at least two")):
+        with pytest.raises(ValueError, match=msg):
+            fields.define_field(env.qa1, *args, **pro)
+    fid = fields.define_field(env.qa1, "Upload", "Pack style", "choice", "Blister, Bottle", True, **pro)
+    with pytest.raises(ValueError, match="already exists"):
+        fields.define_field(env.qa1, "Upload", "Pack style", "text", **pro)
+    with pytest.raises(PermissionError, match="Conditional"):
+        fields.define_field(env.qa1, "Upload", "Customer", "text", cond_kind="product", cond_value="MET", **pro)
+    fields.define_field(env.qa1, "Upload", "Customer", "text", cond_kind="product", cond_value="MET",
+                        edition="MaxPro", password=PW)
+    assert env.conn.execute("SELECT meaning FROM signatures").fetchone()[0] == "Approved extra field"
+    assert fid
+
+
+def test_extra_fields_are_validated_stored_and_shown(env):
+    pro = dict(edition="Pro", password=PW)
+    pack = fields.define_field(env.qa1, "Upload", "Pack style", "choice", "Blister,Bottle", True, **pro)
+    qty = fields.define_field(env.qa1, "Upload", "Pack size", "number", **pro)
+    due = fields.define_field(env.qa1, "Upload", "Review due", "date", **pro)
+    args = (env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    with pytest.raises(ValueError, match="Pack style is required"):
+        wf.upload_document(*args)
+    with pytest.raises(ValueError, match="must be one of"):
+        wf.upload_document(*args, extras={pack: "Tube"})
+    with pytest.raises(ValueError, match="must be a number"):
+        wf.upload_document(*args, extras={pack: "Bottle", qty: "ten"})
+    with pytest.raises(ValueError, match="must be a date"):
+        wf.upload_document(*args, extras={pack: "Bottle", due: "31/12/2026"})
+    with pytest.raises(ValueError, match="does not apply"):
+        wf.upload_document(*args, extras={pack: "Bottle", 999: "x"})
+    assert env.conn.execute("SELECT COUNT(*) FROM versions").fetchone()[0] == 0  # nothing saved by failures
+    vid = wf.upload_document(*args, extras={str(pack): "Bottle", qty: "30", due: "2027-06-01"})
+    assert fields.values_for(env.conn, "Upload", vid) == [("Pack style", "Bottle"), ("Pack size", "30"),
+                                                          ("Review due", "2027-06-01")]
+    fields.retire_field(env.qa1, due, edition="Pro")
+    assert [f["label"] for f in fields.fields_for(env.conn, "Upload")] == ["Pack style", "Pack size"]
+    assert fields.values_for(env.conn, "Upload", vid)[2] == ("Review due", "2027-06-01")  # history kept
+    wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-119", "CC-2", env.master, extras={pack: "Blister"})
+
+
+def test_extra_fields_on_indent_and_conditions(env):
+    mx = dict(edition="MaxPro", password=PW)
+    line = fields.define_field(env.qa1, "Indent", "Line", "text", "", True, **mx)
+    bp_only = fields.define_field(env.qa1, "Upload", "Customer", "text", "", True, "doc_type", "BPCR", **mx)
+    met_only = fields.define_field(env.qa1, "Upload", "Tablet colour", "text", "", True, "product", "MET", **mx)
+    # a QC format needs neither condition-bound field: it is not a BPCR, but the product is MET
+    with pytest.raises(ValueError, match="Tablet colour is required"):
+        wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master)
+    wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master, extras={met_only: "White"})
+    wf.add_product(env.qa1, "Atorvastatin tablets", "ATO")
+    wf.upload_document(env.qc1, "QC format", "ATO", "QC-FRM-300", "CC-1", env.master)  # neither field applies
+    bp = wf.upload_document(env.mfg1, "BPCR", "ATO", "BPCR-ATO-01", "CC-1", env.master, extras={bp_only: "Acme"})
+    wf.approve_version(env.qa1, bp)
+    wf.make_effective(env.qa1, bp, env.clock.d.date())
+    with pytest.raises(ValueError, match="Line is required"):
+        wf.request_issue(env.mfg1, bp, 1)
+    r = wf.request_issue(env.mfg1, bp, 1, extras={line: "Line 3"})
+    assert fields.values_for(env.conn, "Indent", r["issue_id"]) == [("Line", "Line 3")]
+
+
+def test_named_scheme_rules_and_use_at_indent(env):
+    pro = dict(edition="Pro", password=PW)
+    cfg = {"prefix": "TAB", "use_product_code": True, "year": "YY", "sep": "-", "pad": 4, "reset": "yearly"}
+    with pytest.raises(PermissionError, match="not part of this edition"):
+        schemes.define_scheme(env.qa1, "Tablets", cfg)
+    with pytest.raises(PermissionError, match="wrong password"):
+        schemes.define_scheme(env.qa1, "Tablets", cfg, edition="Pro")
+    with pytest.raises(ValueError, match="month"):
+        schemes.define_scheme(env.qa1, "Bad", dict(cfg, reset="monthly"), **pro)
+    with pytest.raises(PermissionError, match="Site-specific"):
+        schemes.define_scheme(env.qa1, "Sited", dict(cfg, site="S1"), **pro)
+    schemes.define_scheme(env.qa1, "Tablets", cfg, **pro)
+    schemes.define_scheme(env.qa1, "Capsules", dict(cfg, prefix="CAP", sep="/"), **pro)
+    with pytest.raises(ValueError, match="already exists"):
+        schemes.define_scheme(env.qa1, "Tablets", cfg, **pro)
+    with pytest.raises(ValueError, match="BPCR documents only"):
+        wf.upload_document(env.qc1, "QC format", "MET", "QC-FRM-118", "CC-1", env.master, scheme_name="Tablets")
+    with pytest.raises(ValueError, match="No active numbering scheme"):
+        wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-01", "CC-1", env.master, scheme_name="Nope")
+    bp = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-01", "CC-1", env.master, scheme_name="Tablets")
+    cp = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-02", "CC-1", env.master, scheme_name="Capsules")
+    plain = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-03", "CC-1", env.master)  # default scheme
+    for v in (bp, cp, plain):
+        wf.approve_version(env.qa1, v)
+        wf.make_effective(env.qa1, v, env.clock.d.date())
+    assert wf.request_issue(env.mfg1, bp, 1)["batch_no"] == "TAB-MET-26-0001"
+    assert wf.request_issue(env.mfg1, bp, 1)["batch_no"] == "TAB-MET-26-0002"
+    assert wf.request_issue(env.mfg1, cp, 1)["batch_no"] == "CAP/MET/26/0001"  # own counter
+    assert wf.request_issue(env.mfg1, plain, 1)["batch_no"] == "B-MET-26-0001"  # default scheme untouched
+    with pytest.raises(ValueError, match="already uses the 'Tablets'"):
+        wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-01", "CC-2", env.master, scheme_name="Capsules")
+    v2 = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-01", "CC-2", env.master)  # inherits the scheme
+    assert env.conn.execute("SELECT scheme_name FROM documents WHERE doc_code='BPCR-MET-01'").fetchone()[0] == "Tablets"
+
+
+def test_scheme_revision_keeps_numbers_and_counter(env):
+    pro = dict(edition="Pro", password=PW)
+    cfg = {"prefix": "TAB", "use_product_code": True, "year": "YY", "sep": "-", "pad": 4, "reset": "yearly"}
+    schemes.define_scheme(env.qa1, "Tablets", cfg, **pro)
+    bp = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-01", "CC-1", env.master, scheme_name="Tablets")
+    wf.approve_version(env.qa1, bp)
+    wf.make_effective(env.qa1, bp, env.clock.d.date())
+    assert wf.request_issue(env.mfg1, bp, 1)["batch_no"] == "TAB-MET-26-0001"
+    assert schemes.list_schemes(env.conn)[0]["locked"] is True
+    with pytest.raises(LookupError):
+        schemes.revise_scheme(env.qa1, "Missing", cfg, **pro)
+    schemes.revise_scheme(env.qa1, "Tablets", dict(cfg, prefix="TB"), **pro)
+    rows = {(r["version"], r["status"]): r for r in schemes.list_schemes(env.conn)}
+    assert set(rows) == {(1, "Retired"), (2, "Active")} and rows[(1, "Retired")]["used"] == 1 and not rows[(2, "Active")]["locked"]
+    assert rows[(2, "Active")]["example"] == "TB-MET-26-0001"
+    assert wf.request_issue(env.mfg1, bp, 1)["batch_no"] == "TB-MET-26-0002"  # counter carries on, old numbers stay
+    assert env.conn.execute("SELECT COUNT(*) FROM batches WHERE batch_no='TAB-MET-26-0001'").fetchone()[0] == 1
+
+
+def test_two_schemes_that_would_repeat_a_number_are_refused_clearly(env):
+    pro = dict(edition="Pro", password=PW)
+    cfg = {"prefix": "B", "use_product_code": True, "year": "YY", "sep": "-", "pad": 4, "reset": "yearly"}
+    schemes.define_scheme(env.qa1, "Same", cfg, **pro)
+    bp1 = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-01", "CC-1", env.master, scheme_name="Same")
+    bp2 = wf.upload_document(env.mfg1, "BPCR", "MET", "BPCR-MET-02", "CC-1", env.master)  # default scheme: also B-MET-26-0001
+    for v in (bp1, bp2):
+        wf.approve_version(env.qa1, v)
+        wf.make_effective(env.qa1, v, env.clock.d.date())
+    assert wf.request_issue(env.mfg1, bp1, 1)["batch_no"] == "B-MET-26-0001"
+    with pytest.raises(ValueError, match="Another scheme produces the same number"):
+        wf.request_issue(env.mfg1, bp2, 1)
+    assert env.conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0] == 1  # the failed request left nothing behind
+
+
+def test_site_code_in_maxpro_numbering(env):
+    mx = dict(edition="MaxPro", password=PW)
+    cfg = {"prefix": "B", "site": "VZ1", "use_product_code": True, "year": "YY", "sep": "-", "pad": 4, "reset": "yearly"}
+    schemes.define_scheme(env.qa1, "Vizag", cfg, **mx)
+    assert schemes.list_schemes(env.conn)[0]["example"] == "B-VZ1-MET-26-0001"
+    with pytest.raises(ValueError, match="Site code"):
+        schemes.define_scheme(env.qa1, "Bad", dict(cfg, site="TOOLONG"), **mx)

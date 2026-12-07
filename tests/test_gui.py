@@ -49,13 +49,13 @@ def app_env(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "dialogs", fake)
     monkeypatch.setattr(QDialog, "exec", lambda self: QDialog.Accepted)
     conn = db.connect(str(tmp_path / "g.db"))
-    for u, r in [("qa1", "QA"), ("qa2", "QA"), ("qc1", "QC"), ("adm", "Admin")]:
+    for u, r in [("qa1", "QA"), ("qa2", "QA"), ("qc1", "QC"), ("mfg1", "Manufacturing"), ("adm", "Admin")]:
         security.add_user(conn, u, u.upper(), r, PW)
     master = tmp_path / "m.pdf"
     c = canvas.Canvas(str(master))
     c.drawString(100, 700, "Master")
     c.save()
-    sess = {u: security.login(conn, u, PW) for u in ("qa1", "qc1", "adm")}
+    sess = {u: security.login(conn, u, PW) for u in ("qa1", "qc1", "mfg1", "adm")}
     win = ui.MainWindow(conn, sess["qa1"], str(tmp_path), dict(TRIAL), print_fn=lambda *a: True)
     return types.SimpleNamespace(app=app, conn=conn, sess=sess, win=win, fake=fake, master=str(master))
 
@@ -115,7 +115,7 @@ def test_base_workflow_through_the_screens(app_env):
         os.makedirs(shots, exist_ok=True)
         w.show()
         for i, name in enumerate(("dashboard", "documents", "training", "issue", "reprint", "returns", "destruction",
-                                 "registers", "admin")):
+                                 "offline", "registers", "admin")):
             w.tabs.setCurrentIndex(i)
             w.grab().save(f"{shots}/{name}.png")
 
@@ -257,3 +257,123 @@ def test_training_gate_and_signatures_through_the_screens(app_env, monkeypatch):
         w.show()
         w.tabs.setCurrentIndex(w.tab_objs.index(training))
         w.grab().save(f"{shots}/training.png")
+
+
+def test_offline_registration_screen_and_dual_verification(app_env):
+    from PySide6.QtCore import QDate, QDateTime, QTime
+    e, w = app_env, app_env.win
+    w.lic = {"state": "active", "writable": True, "edition": "Pro", "days_left": 300, "banner": False}
+    tab = lambda cls: next(x for x in w.tab_objs if isinstance(x, cls))
+    off = tab(ui.OfflineTab)
+    wf.add_product(e.sess["qa1"], "Metformin HCl tablets", "MET")
+    v = wf.upload_document(e.sess["qc1"], "QC format", "MET", "QC-FRM-118", "CC-1", e.master)
+    wf.approve_version(e.sess["qa1"], v)
+    wf.make_effective(e.sess["qa1"], v, dt.date(2026, 12, 3))
+    w.refresh_all()
+    assert w.tabs.isTabVisible(w.tab_objs.index(off))
+    off.no.setText("OFF-0001/26")
+    off.who.setText("A. Kumar")
+    off.dept.setText("QC")
+    off.when.setDateTime(QDateTime(QDate(2026, 12, 3), QTime(9, 0)))
+    off.register()  # no downtime reference
+    assert "mandatory" in e.fake.errors[-1]
+    off.ref.setText("DT-2026-007")
+    off.register()
+    assert off.table.rowCount() == 1 and off.table.item(0, 6).text() == ""
+    assert any(m.startswith("SIGN: Electronic signature: Registered offline issue") for m in e.fake.infos)
+    assert off.ref.text() == "DT-2026-007"  # the downtime reference stays for the next entry
+    off.no.setText("OFF-0003/26")
+    off.who.setText("B. Rao")
+    off.dept.setText("QC")
+    off.register()  # skips OFF-0002/26, which must show up as a gap
+    assert off.table.rowCount() == 2 and "OFF-0002/26" in off.gaps.text()
+    # MaxPro: a second QA user verifies
+    w.lic = {"state": "active", "writable": True, "edition": "MaxPro", "days_left": 300, "banner": False}
+    w.refresh_all()
+    off.table.selectRow(0)
+    off.verify()
+    assert "cannot verify" in e.fake.errors[-1]
+    w.set_session(security.login(e.conn, "qa2", PW))
+    off.table.selectRow(0)
+    off.verify()
+    assert off.table.item(0, 7).text() == "qa2"
+    # Base edition: no offline tab
+    w.lic = {"state": "active", "writable": True, "edition": "Base", "days_left": 300, "banner": False}
+    w.refresh_all()
+    assert not w.tabs.isTabVisible(w.tab_objs.index(off))
+    shots = os.environ.get("DOCUGATE_SHOTS")
+    if shots:
+        w.lic = {"state": "active", "writable": True, "edition": "MaxPro", "days_left": 300, "banner": False}
+        w.refresh_all()
+        w.show()
+        w.tabs.setCurrentIndex(w.tab_objs.index(off))
+        w.grab().save(f"{shots}/offline.png")
+
+
+def test_extra_fields_and_numbering_schemes_through_the_screens(app_env):
+    e, w = app_env, app_env.win
+    w.lic = {"state": "active", "writable": True, "edition": "Pro", "days_left": 300, "banner": False}
+    tab = lambda cls: next(x for x in w.tab_objs if isinstance(x, cls))
+    admin, docs, issue = tab(ui.AdminTab), tab(ui.DocumentsTab), tab(ui.IssueTab)
+    wf.add_product(e.sess["qa1"], "Metformin HCl tablets", "MET")
+    w.refresh_all()
+    assert admin.pages.isTabVisible(2) and admin.pages.isTabVisible(3) and admin.fd_cond.isHidden()
+    # QA defines a mandatory choice field on the upload form
+    admin.fd_label.setText("Pack style")
+    admin.fd_type.setCurrentText("choice")
+    admin.fd_choices.setText("Blister,Bottle")
+    admin.fd_mand.setChecked(True)
+    admin.add_field()
+    assert admin.fd_table.rowCount() == 1 and any(m.startswith("SIGN: Electronic signature: Approved extra field") for m in e.fake.infos)
+    dlg = ui.UploadDialog(e.conn)
+    assert len(dlg.extra_widgets) == 1 and dlg.scheme.isHidden()
+    with pytest.raises(ValueError, match="Pack style is required"):
+        wf.upload_document(e.sess["qc1"], "QC format", "MET", "QC-FRM-118", "CC-1", e.master, extras=dlg.extras())
+    next(iter(dlg.extra_widgets.values())).setCurrentText("Bottle")
+    wf.upload_document(e.sess["qc1"], "QC format", "MET", "QC-FRM-118", "CC-1", e.master, extras=dlg.extras())
+    w.refresh_all()
+    assert docs.table.item(0, 7).text() == "Pack style: Bottle"
+    # QA designs a numbering scheme and the BPCR upload offers it
+    admin.sc_name.setText("Tablets")
+    admin.sc.prefix.setText("TAB")
+    assert admin.sc.preview.text() == "TAB-MET-26-0001"
+    admin.create_scheme()
+    assert admin.sc_table.rowCount() == 1 and admin.sc_table.item(0, 3).text() == "TAB-MET-26-0001"
+    dlg2 = ui.UploadDialog(e.conn)
+    dlg2.type.setCurrentText("BPCR")
+    assert not dlg2.scheme.isHidden() and dlg2.scheme_name() is None
+    dlg2.scheme.setCurrentIndex(1)
+    assert dlg2.scheme_name() == "Tablets"
+    next(iter(dlg2.extra_widgets.values())).setCurrentText("Blister")  # the field applies to every document type
+    bp = wf.upload_document(e.sess["mfg1"], "BPCR", "MET", "BPCR-MET-01", "CC-1", e.master,
+                            extras=dlg2.extras(), scheme_name=dlg2.scheme_name())
+    wf.approve_version(e.sess["qa1"], bp, edition="Pro", password=PW)
+    wf.make_effective(e.sess["qa1"], bp, dt.date(2026, 12, 3), edition="Pro", password=PW)
+    # a mandatory field on the indent form
+    admin.fd_form.setCurrentText("Indent")
+    admin.fd_label.setText("Line")
+    admin.fd_type.setCurrentText("text")
+    admin.fd_mand.setChecked(True)
+    admin.add_field()
+    w.set_session(e.sess["mfg1"])
+    assert len(issue.extra_widgets) == 1
+    issue.request()
+    assert "Line is required" in e.fake.errors[-1]
+    next(iter(issue.extra_widgets.values())).setText("Line 3")
+    issue.request()
+    assert "TAB-MET-26-0001" in e.fake.infos[-1] and issue.table.item(0, 7).text() == "Line: Line 3"
+    # MaxPro shows the condition widgets, Base hides the pages
+    w.lic = {"state": "active", "writable": True, "edition": "MaxPro", "days_left": 300, "banner": False}
+    w.set_session(e.sess["qa1"])
+    assert not admin.fd_cond.isHidden() and admin.sc.site.isEnabled()
+    w.lic = {"state": "active", "writable": True, "edition": "Base", "days_left": 300, "banner": False}
+    w.refresh_all()
+    assert not admin.pages.isTabVisible(2) and not admin.pages.isTabVisible(3)
+    shots = os.environ.get("DOCUGATE_SHOTS")
+    if shots:
+        w.lic = {"state": "active", "writable": True, "edition": "MaxPro", "days_left": 300, "banner": False}
+        w.set_session(e.sess["qa1"])
+        w.show()
+        w.tabs.setCurrentIndex(w.tab_objs.index(admin))
+        admin.pages.setCurrentIndex(2)
+        w.grab().save(f"{shots}/schemes.png")

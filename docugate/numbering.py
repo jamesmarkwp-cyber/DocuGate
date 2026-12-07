@@ -1,6 +1,7 @@
 """Set numbers (0001/26) and company-defined batch numbers."""
 import json
 import re
+import sqlite3
 
 from . import db
 
@@ -32,10 +33,11 @@ def get_scheme(conn):
     return json.loads(r["value"]) if r else dict(DEFAULT_SCHEME)
 
 
-def set_scheme(conn, scheme, user):
-    """QA defines the batch numbering scheme. Locked once any batch number exists."""
+def validate_scheme(scheme):
     if not re.fullmatch(r"[A-Za-z0-9]{0,6}", scheme["prefix"]):
         raise ValueError("Prefix: up to 6 letters or digits")
+    if not re.fullmatch(r"[A-Za-z0-9]{0,4}", scheme.get("site", "")):
+        raise ValueError("Site code: up to 4 letters or digits")
     if scheme["year"] not in ("YY", "YYYY", ""):
         raise ValueError("Year must be YY, YYYY or empty")
     if scheme["sep"] not in ("-", "/", ""):
@@ -51,6 +53,11 @@ def set_scheme(conn, scheme, user):
         raise ValueError("A monthly reset needs the year and month in the batch number")
     if scheme["reset"] == "per_product" and not scheme["use_product_code"]:
         raise ValueError("A per-product reset needs the product code in the batch number")
+
+
+def set_scheme(conn, scheme, user):
+    """QA defines the default batch numbering scheme. Locked once any batch number exists."""
+    validate_scheme(scheme)
     with db.tx(conn):
         if conn.execute("SELECT 1 FROM batches LIMIT 1").fetchone():
             raise ValueError("Scheme is locked because batch numbers already exist")
@@ -59,8 +66,20 @@ def set_scheme(conn, scheme, user):
         db.audit(conn, user, "SET_BATCH_SCHEME", "batch_scheme", json.dumps(scheme))
 
 
+def load_scheme_by_name(conn, name):
+    """Latest active version of a named scheme, as (id, settings) or None."""
+    r = conn.execute("SELECT * FROM numbering_schemes WHERE name=? AND status='Active' ORDER BY version DESC LIMIT 1",
+                     (name,)).fetchone()
+    if r is None:
+        return None
+    return r["id"], {"prefix": r["prefix"], "site": r["site"], "use_product_code": bool(r["use_product_code"]),
+                     "year": r["year"], "month": bool(r["month"]), "sep": r["sep"], "pad": r["pad"], "reset": r["reset"]}
+
+
 def format_batch(scheme, code, today, n):
     parts = [scheme["prefix"]] if scheme["prefix"] else []
+    if scheme.get("site"):
+        parts.append(scheme["site"])
     if scheme["use_product_code"]:
         parts.append(code)
     if scheme["year"] == "YY":
@@ -73,20 +92,25 @@ def format_batch(scheme, code, today, n):
     return scheme["sep"].join(parts)
 
 
-def reserve_batch(conn, product_code, today, product_id=None):
-    """Generate the next batch number and put it in the register as Reserved."""
-    scheme = get_scheme(conn)
+def reserve_batch(conn, product_code, today, product_id=None, scheme=None, key="batch", scheme_id=None):
+    """Generate the next batch number and put it in the register as Reserved.
+    The default scheme uses key 'batch'; a named scheme keeps its own counter."""
+    scheme = scheme or get_scheme(conn)
     reset = scheme["reset"]
-    name, period = "batch", str(today.year)
+    name, period = key, str(today.year)
     if reset == "monthly":
         period = f"{today.year}{today.month:02d}"
     elif reset == "never":
         period = "all"
     elif reset == "per_product":
-        name, period = f"batch:{product_code}", "all"
+        name, period = f"{key}:{product_code}", "all"
     batch_no = format_batch(scheme, product_code, today, _bump(conn, name, period))
-    cur = conn.execute("INSERT INTO batches(batch_no,status,product_id) VALUES(?, 'Reserved', ?)",
-                       (batch_no, product_id))
+    try:
+        cur = conn.execute("INSERT INTO batches(batch_no,status,product_id,scheme_id) VALUES(?, 'Reserved', ?, ?)",
+                           (batch_no, product_id, scheme_id))
+    except sqlite3.IntegrityError:
+        raise ValueError(f"Batch number {batch_no} already exists. Another scheme produces the same number; "
+                         "change the prefix or site code") from None
     return batch_no, cur.lastrowid
 
 

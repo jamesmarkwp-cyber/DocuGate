@@ -6,14 +6,14 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QEvent, Qt, QTimer
+from PySide6.QtCore import QDate, QDateTime, QEvent, Qt, QTime, QTimer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateEdit, QDateTimeEdit, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget,
     QVBoxLayout, QWidget)
 
-from . import db, features, licensing, numbering, security, stamp, workflow as wf
+from . import db, features, fields, licensing, numbering, offline, schemes, security, stamp, workflow as wf
 
 QSS = """
 QWidget { font-size: 13px; }
@@ -130,6 +130,89 @@ def banner_text(lic):
     return f"Licence expires in {lic['days_left']} days." if lic.get("banner") else ""
 
 
+def build_field_widget(f):
+    if f["ftype"] == "choice":
+        w = QComboBox()
+        w.addItem("")
+        w.addItems(f["choices"].split(","))
+        return w
+    w = QLineEdit()
+    w.setPlaceholderText({"number": "number", "date": "YYYY-MM-DD", "text": ""}[f["ftype"]])
+    return w
+
+
+def field_value(w):
+    return w.currentText() if isinstance(w, QComboBox) else w.text()
+
+
+def rebuild_extras(form_layout, widgets, field_list):
+    """Fill a form with the extra fields QA defined."""
+    while form_layout.rowCount():
+        form_layout.removeRow(0)
+    widgets.clear()
+    for f in field_list:
+        w = build_field_widget(f)
+        widgets[f["id"]] = w
+        form_layout.addRow(f["label"] + (" *" if f["mandatory"] else ""), w)
+
+
+class SchemeForm(QWidget):
+    """The pieces of a batch numbering scheme with a live preview."""
+    def __init__(self):
+        super().__init__()
+        g = QFormLayout(self)
+        g.setContentsMargins(0, 0, 0, 0)
+        self.prefix, self.site = QLineEdit("B"), QLineEdit()
+        self.site.setPlaceholderText("MaxPro only")
+        self.usecode = QCheckBox("Include product code")
+        self.usecode.setChecked(True)
+        self.year, self.sep, self.reset = QComboBox(), QComboBox(), QComboBox()
+        self.year.addItems(["YY", "YYYY", "none"])
+        self.sep.addItems(["-", "/", "none"])
+        self.reset.addItems(["yearly", "monthly", "per_product", "never"])
+        self.month = QCheckBox("Include month")
+        self.pad = QSpinBox()
+        self.pad.setRange(3, 6)
+        self.pad.setValue(4)
+        self.preview = QLabel()
+        self.preview.setStyleSheet("font-size:16px;font-weight:600;color:#0f4c5c")
+        for label, w in (("Prefix", self.prefix), ("Site code", self.site), ("", self.usecode), ("Year", self.year),
+                         ("", self.month), ("Separator", self.sep), ("Digits", self.pad), ("Reset", self.reset),
+                         ("Preview", self.preview)):
+            g.addRow(label, w)
+        for w in (self.prefix, self.site):
+            w.textChanged.connect(self.update_preview)
+        for w in (self.usecode, self.month):
+            w.stateChanged.connect(self.update_preview)
+        self.pad.valueChanged.connect(self.update_preview)
+        for w in (self.year, self.sep, self.reset):
+            w.currentIndexChanged.connect(self.update_preview)
+        self.update_preview()
+
+    def scheme(self):
+        none = lambda v: "" if v == "none" else v
+        return {"prefix": self.prefix.text().strip(), "site": self.site.text().strip(),
+                "use_product_code": self.usecode.isChecked(), "year": none(self.year.currentText()),
+                "month": self.month.isChecked(), "sep": none(self.sep.currentText()), "pad": self.pad.value(),
+                "reset": self.reset.currentText()}
+
+    def load(self, d):
+        self.prefix.setText(d["prefix"])
+        self.site.setText(d.get("site", ""))
+        self.usecode.setChecked(d["use_product_code"])
+        self.year.setCurrentText(d["year"] or "none")
+        self.month.setChecked(bool(d.get("month")))
+        self.sep.setCurrentText(d["sep"] or "none")
+        self.pad.setValue(int(d["pad"]))
+        self.reset.setCurrentText(d["reset"])
+
+    def update_preview(self, *_):
+        try:
+            self.preview.setText(schemes.preview(self.scheme()))
+        except Exception:
+            self.preview.setText("")
+
+
 # ---------------------------------------------------------------- login
 class LoginDialog(QDialog):
     def __init__(self, conn, title="Sign in"):
@@ -163,6 +246,7 @@ class LoginDialog(QDialog):
 class UploadDialog(QDialog):
     def __init__(self, conn):
         super().__init__()
+        self.conn, self.extra_widgets = conn, {}
         self.setWindowTitle("Upload document")
         self.type = QComboBox()
         self.type.addItems(wf.DOC_TYPES)
@@ -181,11 +265,37 @@ class UploadDialog(QDialog):
         form.addRow("Document code", self.code)
         form.addRow("Change control no.", self.cc)
         form.addRow("Version", QLabel("Proposed by the application"))
+        self.scheme = QComboBox()
+        self.scheme.addItem("Default scheme", None)
+        for sc in schemes.list_schemes(conn, active_only=True):
+            self.scheme.addItem(sc["name"], sc["name"])
+        form.addRow("Batch numbering scheme", self.scheme)
+        self.extra_holder = QWidget()
+        self.extra_form = QFormLayout(self.extra_holder)
+        self.extra_form.setContentsMargins(0, 0, 0, 0)
+        form.addRow(self.extra_holder)
         form.addRow("Word or PDF file", row)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+        self.form = form
+        self.type.currentIndexChanged.connect(self.rebuild)
+        self.product.currentIndexChanged.connect(self.rebuild)
+        self.rebuild()
+
+    def rebuild(self, *_):
+        rebuild_extras(self.extra_form, self.extra_widgets,
+                       fields.fields_for(self.conn, "Upload", self.type.currentText(), self.product.currentData() or ""))
+        show = self.type.currentText() == "BPCR" and self.scheme.count() > 1
+        self.scheme.setVisible(show)
+        self.form.labelForField(self.scheme).setVisible(show)
+
+    def extras(self):
+        return {fid: field_value(w) for fid, w in self.extra_widgets.items()}
+
+    def scheme_name(self):
+        return self.scheme.currentData() if self.type.currentText() == "BPCR" else None
 
     def pick(self):
         f, _ = QFileDialog.getOpenFileName(self, "Select file", "", "Documents (*.docx *.pdf)")
@@ -222,6 +332,8 @@ class DashboardTab(Tab):
         ("Copies to retrieve", "SELECT COUNT(*) FROM sets s JOIN issues i ON i.id=s.issue_id "
                                "JOIN versions v ON v.id=i.version_id WHERE v.status='Obsolete' AND s.status='Issued'", None),
         ("Scheduled versions", "SELECT COUNT(*) FROM versions WHERE status='Scheduled'", None),
+        ("Late offline entries", "SELECT COUNT(*) FROM offline_sets WHERE late=1", "offline_registration"),
+        ("Offline to verify", "SELECT COUNT(*) FROM offline_sets WHERE verified_by IS NULL", "dual_sign"),
         ("Training follow-up", "SELECT COUNT(*) FROM training_pending WHERE closed_at IS NULL", "sop_training"),
         ("Batches with multiple sets", "SELECT COUNT(*) FROM (SELECT batch_no FROM sets WHERE batch_no IS NOT NULL "
                                        "AND status IN ('Used','Partly used') GROUP BY batch_no HAVING COUNT(*)>1)",
@@ -242,7 +354,7 @@ class DashboardTab(Tab):
             v.addWidget(num)
             self.values[name], self.tiles[name] = num, tile
             lay.addWidget(tile, n // 3, n % 3)
-        lay.setRowStretch(2, 1)
+        lay.setRowStretch(4, 1)
 
     def refresh(self):
         for name, q, feat in self.QUERIES:
@@ -254,7 +366,7 @@ class DocumentsTab(Tab):
     def __init__(self, win):
         super().__init__(win)
         lay = QVBoxLayout(self)
-        self.table = make_table(["Document", "Ver", "Type", "Product", "Status", "Effective", "CC no."])
+        self.table = make_table(["Document", "Ver", "Type", "Product", "Status", "Effective", "CC no.", "Details"])
         row = QHBoxLayout()
         self.btn = {}
         for label, fn in (("Upload", self.upload), ("Approve", self.approve),
@@ -274,7 +386,9 @@ class DocumentsTab(Tab):
             "FROM versions v JOIN documents d ON d.id=v.document_id JOIN products p ON p.id=d.product_id "
             "ORDER BY d.doc_code, v.version DESC").fetchall()
         fill(self.table, [(r["doc_code"], f"{r['version']:02d}", r["doc_type"], r["name"], r["status"],
-                           r["effective_date"], r["cc_no"]) for r in rows], [r["id"] for r in rows])
+                           r["effective_date"], r["cc_no"],
+                           "; ".join(f"{k}: {v}" for k, v in fields.values_for(self.conn, "Upload", r["id"])))
+                          for r in rows], [r["id"] for r in rows])
 
     def apply_role(self, role, writable):
         self.btn["Upload"].setEnabled(writable and role in ("QA", "QC", "Manufacturing"))
@@ -289,7 +403,7 @@ class DocumentsTab(Tab):
             return
         path = store_master(dlg.file.text(), self.win.home) if dlg.file.text() else ""
         wf.upload_document(self.s, dlg.type.currentText(), dlg.product.currentData() or "",
-                           dlg.code.text(), dlg.cc.text(), path)
+                           dlg.code.text(), dlg.cc.text(), path, extras=dlg.extras(), scheme_name=dlg.scheme_name())
         self.win.refresh_all()
 
     @guarded
@@ -471,10 +585,15 @@ class IssueTab(Tab):
         self.sets.setRange(1, 99)
         self.req = QPushButton("Request issue")
         self.req.clicked.connect(self.request)
+        self.extra_widgets = {}
+        self.extra_holder = QWidget()
+        self.extra_form = QFormLayout(self.extra_holder)
+        self.extra_form.setContentsMargins(0, 0, 0, 0)
+        self.doc.currentIndexChanged.connect(self.rebuild_extras)
         for w in (QLabel("Document"), self.doc, QLabel("Sets"), self.sets, self.req):
             form.addWidget(w)
         form.addStretch()
-        self.table = make_table(["Request", "Document", "Ver", "Sets", "Requested by", "Batch no.", "Status"])
+        self.table = make_table(["Request", "Document", "Ver", "Sets", "Requested by", "Batch no.", "Status", "Details"])
         row = QHBoxLayout()
         self.approve_btn = QPushButton("Approve and print")
         self.reject_btn = QPushButton("Reject")
@@ -483,7 +602,7 @@ class IssueTab(Tab):
         row.addWidget(self.approve_btn)
         row.addWidget(self.reject_btn)
         row.addStretch()
-        for x in (form, self.table, row):
+        for x in (form, self.extra_holder, self.table, row):
             lay.addLayout(x) if not isinstance(x, QWidget) else lay.addWidget(x)
 
     def refresh(self):
@@ -499,7 +618,19 @@ class IssueTab(Tab):
             "FROM issues i JOIN versions v ON v.id=i.version_id JOIN documents d ON d.id=v.document_id "
             "LEFT JOIN batches b ON b.id=i.batch_id WHERE i.kind='Usage' ORDER BY i.id DESC").fetchall()
         fill(self.table, [(f"IR-{r['id']:04d}", r["doc_code"], f"{r['version']:02d}", r["sets_requested"],
-                           r["requested_by"], r["batch_no"], r["status"]) for r in rows], [r["id"] for r in rows])
+                           r["requested_by"], r["batch_no"], r["status"],
+                           "; ".join(f"{k}: {v}" for k, v in fields.values_for(self.conn, "Indent", r["id"])))
+                          for r in rows], [r["id"] for r in rows])
+
+    def rebuild_extras(self, *_):
+        vid = self.doc.currentData()
+        r = self.conn.execute("SELECT d.doc_type, p.code FROM versions v JOIN documents d ON d.id=v.document_id "
+                              "JOIN products p ON p.id=d.product_id WHERE v.id=?", (vid,)).fetchone() if vid else None
+        rebuild_extras(self.extra_form, self.extra_widgets,
+                       fields.fields_for(self.conn, "Indent", r["doc_type"], r["code"]) if r else [])
+
+    def extras(self):
+        return {fid: field_value(w) for fid, w in self.extra_widgets.items()}
 
     def apply_role(self, role, writable):
         self.req.setEnabled(writable and role in ISSUABLE)
@@ -510,7 +641,7 @@ class IssueTab(Tab):
     def request(self):
         if self.doc.currentData() is None:
             raise ValueError("No effective document is available for your role")
-        r = wf.request_issue(self.s, self.doc.currentData(), self.sets.value())
+        r = wf.request_issue(self.s, self.doc.currentData(), self.sets.value(), extras=self.extras())
         if r["batch_no"]:
             dialogs.info(self, f"Request raised. Batch number {r['batch_no']} reserved.")
         self.win.refresh_all()
@@ -725,6 +856,102 @@ class DestructionTab(Tab):
         self.win.refresh_all()
 
 
+class OfflineTab(Tab):
+    feature = "offline_registration"
+
+    def __init__(self, win):
+        super().__init__(win)
+        lay = QVBoxLayout(self)
+        self.no, self.who, self.dept, self.ref = QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit()
+        self.no.setPlaceholderText("OFF-0001/26")
+        self.who.setPlaceholderText("Issued to")
+        self.dept.setPlaceholderText("Department")
+        self.ref.setPlaceholderText("Downtime reference")
+        self.doc = QComboBox()
+        now = db.now()
+        self.when = QDateTimeEdit(QDateTime(QDate(now.year, now.month, now.day), QTime(now.hour, now.minute)))
+        self.when.setCalendarPopup(True)
+        self.when.setDisplayFormat("dd MMM yyyy HH:mm")
+        self.reg = QPushButton("Register offline set")
+        self.reg.clicked.connect(self.register)
+        row1, row2 = QHBoxLayout(), QHBoxLayout()
+        for w in (self.no, self.doc, self.who, self.dept):
+            row1.addWidget(w)
+        for w in (QLabel("Actual issue time"), self.when, self.ref, self.reg):
+            row2.addWidget(w)
+        self.table = make_table(["Offline no.", "Document", "Issued to", "Dept", "Issued at", "Entered at", "Late",
+                                 "Verified by"])
+        self.verify_btn, self.void_btn = QPushButton("Verify selected"), QPushButton("Account for unused number")
+        self.verify_btn.clicked.connect(self.verify)
+        self.void_btn.clicked.connect(self.void)
+        self.hours, self.hours_btn = QSpinBox(), QPushButton("Save")
+        self.hours.setRange(1, 720)
+        self.hours_btn.clicked.connect(self.save_hours)
+        row3 = QHBoxLayout()
+        for w in (self.verify_btn, self.void_btn, QLabel("Late after (hours)"), self.hours, self.hours_btn):
+            row3.addWidget(w)
+        row3.addStretch()
+        self.gaps = QLabel()
+        for x in (row1, row2):
+            lay.addLayout(x)
+        lay.addWidget(self.table)
+        lay.addLayout(row3)
+        lay.addWidget(self.gaps)
+
+    def refresh(self):
+        self.doc.clear()
+        for r in self.conn.execute(
+                "SELECT v.id, d.doc_code, v.version FROM versions v JOIN documents d ON d.id=v.document_id "
+                "WHERE v.effective_date IS NOT NULL AND v.status IN ('Effective','Obsolete') ORDER BY d.doc_code, v.version"):
+            self.doc.addItem(f"{r['doc_code']} v{r['version']:02d}", r["id"])
+        fill(self.table, [(r["offline_no"], f"{r['doc_code']} v{r['version']:02d}", r["issued_to"], r["dept"],
+                           r["issued_at"], r["entered_at"], "LATE" if r["late"] else "", r["verified_by"])
+                          for r in offline.offline_register(self.conn)])
+        gaps = offline.offline_gaps(self.conn)
+        self.gaps.setText("Gaps in the offline series: " + ", ".join(gaps) if gaps else "No gaps in the offline series.")
+        self.gaps.setStyleSheet("color:#b00020;font-weight:600" if gaps else "color:#2e7d32")
+        self.hours.setValue(offline.get_late_hours(self.conn))
+        self.verify_btn.setVisible(features.has(self.win.edition, "dual_sign"))
+
+    def apply_role(self, role, writable):
+        for w in (self.reg, self.verify_btn, self.void_btn):
+            w.setEnabled(writable and role == "QA")
+        self.hours.setEnabled(role == "Admin")
+        self.hours_btn.setEnabled(writable and role == "Admin")
+
+    @guarded
+    def register(self):
+        r = offline.register_offline_set(self.s, self.no.text(), self.doc.currentData() or 0, self.who.text(),
+                                         self.dept.text(), self.when.dateTime().toPython(), self.ref.text(),
+                                         edition=self.win.edition, password=self.win.ask_sign("Registered offline issue"))
+        for w in (self.no, self.who, self.dept):
+            w.clear()
+        if r["late"]:
+            dialogs.info(self, "Registered. This entry is marked LATE.")
+        self.win.refresh_all()
+
+    @guarded
+    def verify(self):
+        offline.verify_offline_set(self.s, selected_text(self.table), edition=self.win.edition,
+                                   password=self.win.ask_sign("Verified back-entry"))
+        self.win.refresh_all()
+
+    @guarded
+    def void(self):
+        no, ok = dialogs.ask_text(self, "Offline number to account for (for example OFF-0002/26)")
+        if not ok:
+            return
+        reason, ok = dialogs.ask_text(self, "Reason (spoiled, never used)")
+        if ok:
+            offline.void_offline_number(self.s, no, reason, edition=self.win.edition)
+            self.win.refresh_all()
+
+    @guarded
+    def save_hours(self):
+        offline.set_late_hours(self.s, self.hours.value())
+        dialogs.info(self, "Saved.")
+
+
 class RegistersTab(Tab):
     def __init__(self, win):
         super().__init__(win)
@@ -833,9 +1060,54 @@ class AdminTab(Tab):
         f4.addRow("Status", self.lic_info)
         f4.addRow(self.key)
         f4.addRow(self.activate_btn)
-        for g in (g1, g2, g3, g4):
-            lay.addWidget(g)
-        lay.addStretch()
+        # numbering schemes (Pro and above)
+        g5 = QGroupBox("Numbering schemes (QA)")
+        v5 = QVBoxLayout(g5)
+        self.sc_name = QLineEdit()
+        self.sc_name.setPlaceholderText("Scheme name, for example Tablets")
+        self.sc = SchemeForm()
+        self.sc_create, self.sc_revise = QPushButton("Create scheme"), QPushButton("Save as new version")
+        self.sc_create.clicked.connect(self.create_scheme)
+        self.sc_revise.clicked.connect(self.revise_scheme)
+        self.sc_table = make_table(["Scheme", "Ver", "Status", "Example", "Reset", "Used"])
+        self.sc_table.itemSelectionChanged.connect(self.load_scheme)
+        self._schemes = []
+        sc_row = QHBoxLayout()
+        sc_row.addWidget(self.sc_create)
+        sc_row.addWidget(self.sc_revise)
+        for w in (self.sc_name, self.sc):
+            v5.addWidget(w)
+        v5.addLayout(sc_row)
+        v5.addWidget(self.sc_table)
+        # extra fields (Pro and above)
+        g6 = QGroupBox("Extra fields (QA)")
+        v6 = QVBoxLayout(g6)
+        self.fd_form, self.fd_type, self.fd_cond = QComboBox(), QComboBox(), QComboBox()
+        self.fd_form.addItems(fields.FORMS)
+        self.fd_type.addItems(fields.TYPES)
+        self.fd_cond.addItems(["no condition", "doc_type", "product"])
+        self.fd_label, self.fd_choices, self.fd_cond_value = QLineEdit(), QLineEdit(), QLineEdit()
+        self.fd_label.setPlaceholderText("Label")
+        self.fd_choices.setPlaceholderText("Choices, comma separated")
+        self.fd_cond_value.setPlaceholderText("Condition value")
+        self.fd_mand = QCheckBox("Mandatory")
+        self.fd_add, self.fd_retire = QPushButton("Add field"), QPushButton("Retire selected")
+        self.fd_add.clicked.connect(self.add_field)
+        self.fd_retire.clicked.connect(self.retire_field)
+        self.fd_table = make_table(["Form", "Label", "Type", "Choices", "Mandatory", "Condition", "Active"])
+        r1, r2 = QHBoxLayout(), QHBoxLayout()
+        for w in (self.fd_form, self.fd_label, self.fd_type, self.fd_choices, self.fd_mand):
+            r1.addWidget(w)
+        for w in (self.fd_cond, self.fd_cond_value, self.fd_add, self.fd_retire):
+            r2.addWidget(w)
+        v6.addLayout(r1)
+        v6.addLayout(r2)
+        v6.addWidget(self.fd_table)
+        self.pages = QTabWidget()
+        for g, name in ((g1, "Products"), (g2, "Default numbering"), (g5, "Numbering schemes"),
+                        (g6, "Extra fields"), (g3, "Users"), (g4, "Licence")):
+            self.pages.addTab(g, name)
+        lay.addWidget(self.pages)
         self.update_preview()
 
     def scheme(self):
@@ -860,10 +1132,59 @@ class AdminTab(Tab):
         self.sep.setCurrentText(s["sep"] or "none")
         self.pad.setValue(int(s["pad"]))
         self.reset.setCurrentText(s["reset"])
+        ed = self.win.edition
+        self.pages.setTabVisible(2, features.has(ed, "numbering_builder"))
+        self.pages.setTabVisible(3, features.has(ed, "custom_fields"))
+        self.sc.site.setEnabled(features.has(ed, "site_numbering"))
+        for w in (self.fd_cond, self.fd_cond_value):
+            w.setVisible(features.has(ed, "conditional_fields"))
+        self._schemes = schemes.list_schemes(self.conn)
+        fill(self.sc_table, [(r["name"], r["version"], r["status"], r["example"], r["settings"]["reset"],
+                              "locked" if r["locked"] else "") for r in self._schemes])
+        fill(self.fd_table, [(f["form"], f["label"], f["ftype"], f["choices"], "yes" if f["mandatory"] else "",
+                              f"{f['cond_kind']} = {f['cond_value']}" if f["cond_kind"] else "",
+                              "yes" if f["active"] else "retired") for f in fields.list_fields(self.conn)],
+             [f["id"] for f in fields.list_fields(self.conn)])
+
+    def load_scheme(self):
+        r = self.sc_table.currentRow()
+        if 0 <= r < len(self._schemes):
+            self.sc_name.setText(self._schemes[r]["name"])
+            self.sc.load(self._schemes[r]["settings"])
+
+    @guarded
+    def create_scheme(self):
+        schemes.define_scheme(self.s, self.sc_name.text(), self.sc.scheme(), edition=self.win.edition,
+                              password=self.win.ask_sign("Approved numbering scheme"))
+        self.win.refresh_all()
+
+    @guarded
+    def revise_scheme(self):
+        schemes.revise_scheme(self.s, self.sc_name.text().strip(), self.sc.scheme(), edition=self.win.edition,
+                              password=self.win.ask_sign("Approved numbering scheme"))
+        self.win.refresh_all()
+
+    @guarded
+    def add_field(self):
+        cond = "" if self.fd_cond.currentIndex() == 0 else self.fd_cond.currentText()
+        fields.define_field(self.s, self.fd_form.currentText(), self.fd_label.text(), self.fd_type.currentText(),
+                            self.fd_choices.text(), self.fd_mand.isChecked(), cond, self.fd_cond_value.text(),
+                            edition=self.win.edition, password=self.win.ask_sign("Approved extra field"))
+        self.fd_label.clear()
+        self.fd_choices.clear()
+        self.win.refresh_all()
+
+    @guarded
+    def retire_field(self):
+        fields.retire_field(self.s, selected_id(self.fd_table), edition=self.win.edition)
+        self.win.refresh_all()
 
     def apply_role(self, role, writable):
         for w in (self.pname, self.pcode, self.padd, self.prefix, self.usecode, self.year, self.month,
                   self.sep, self.pad, self.reset, self.save):
+            w.setEnabled(writable and role == "QA")
+        for w in (self.sc_name, self.sc, self.sc_create, self.sc_revise, self.fd_form, self.fd_label, self.fd_type,
+                  self.fd_choices, self.fd_mand, self.fd_cond, self.fd_cond_value, self.fd_add, self.fd_retire):
             w.setEnabled(writable and role == "QA")
         for w in (self.uname, self.ufull, self.upw, self.urole, self.uadd, self.uunlock, self.key, self.activate_btn):
             w.setEnabled(role == "Admin")
@@ -930,8 +1251,8 @@ class MainWindow(QMainWindow):
         top.addWidget(switch)
         self.tabs = QTabWidget()
         self.tab_objs = [DashboardTab(self), DocumentsTab(self), TrainingTab(self), IssueTab(self), ReprintTab(self),
-                         ReturnsTab(self), DestructionTab(self), RegistersTab(self), AdminTab(self)]
-        names = ("Dashboard", "Documents", "Training", "Issue", "Re-print", "Returns", "Destruction", "Registers", "Admin")
+                         ReturnsTab(self), DestructionTab(self), OfflineTab(self), RegistersTab(self), AdminTab(self)]
+        names = ("Dashboard", "Documents", "Training", "Issue", "Re-print", "Returns", "Destruction", "Offline", "Registers", "Admin")
         for name, t in zip(names, self.tab_objs):
             self.tabs.addTab(t, name)
         lay.addLayout(top)
