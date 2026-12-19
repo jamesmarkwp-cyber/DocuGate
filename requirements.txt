@@ -1,0 +1,6 @@
+reportlab
+pypdf
+PySide6
+pypdfium2
+pillow
+pywin32; sys_platform == "win32"

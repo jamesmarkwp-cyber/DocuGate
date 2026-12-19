@@ -1,0 +1,2 @@
+# Only for the vendor tool that issues licence keys (tools/make_license.py). Not needed to run DocuGate.
+cryptography
