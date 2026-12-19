@@ -1,8 +1,18 @@
-
 name: Unzip DocuGate Archive
+
+# Put a DocuGate zip in the repository root, then run this workflow with the zip's name.
+# It replaces the project files in place (README, docugate, tests, tools, packaging, docs),
+# deletes the zip afterwards, and commits the result.
+# Files under .github/workflows are never changed by this workflow (GitHub does not allow it):
+# add or update those two files by hand on the GitHub website.
 
 on:
   workflow_dispatch:
+    inputs:
+      zip_name:
+        description: "ZIP file in the repository root"
+        required: true
+        default: "DocuGate_v0.8.1.zip"
 
 permissions:
   contents: write
@@ -10,6 +20,8 @@ permissions:
 jobs:
   unzip:
     runs-on: ubuntu-latest
+    env:
+      ZIP_NAME: ${{ inputs.zip_name }}
 
     steps:
       - name: Checkout repository
@@ -17,53 +29,63 @@ jobs:
 
       - name: Check ZIP file
         run: |
-          test -f DocuGate_core_v0.1.zip || {
+          case "$ZIP_NAME" in
+            */*|*..*) echo "Use a plain file name"; exit 1 ;;
+          esac
+          test -f "$ZIP_NAME" || {
             echo "ZIP file not found in repository root"
             exit 1
           }
 
-      - name: Safely extract ZIP
+      - name: Safely extract and update the project files
         run: |
           python - <<'PY'
+          import os
+          import shutil
           import zipfile
-          from pathlib import PurePosixPath
-          from pathlib import Path
+          from pathlib import Path, PurePosixPath
 
-          archive = Path("DocuGate_core_v0.1.zip")
-          destination = Path("DocuGate_core_v0.1")
+          archive = Path(os.environ["ZIP_NAME"])
+          tmp = Path(os.environ["RUNNER_TEMP"]) / "unzipped"
+          shutil.rmtree(tmp, ignore_errors=True)
+          tmp.mkdir(parents=True)
 
           with zipfile.ZipFile(archive) as z:
               for item in z.infolist():
-                  name = item.filename.replace("\\", "/")
-                  path = PurePosixPath(name)
-
+                  path = PurePosixPath(item.filename.replace("\\", "/"))
                   if path.is_absolute() or ".." in path.parts:
-                      raise ValueError(
-                          f"Unsafe ZIP path: {item.filename}"
-                      )
-
+                      raise ValueError(f"Unsafe ZIP path: {item.filename}")
                   if item.flag_bits & 1:
-                      raise ValueError(
-                          f"Encrypted ZIP entry: {item.filename}"
-                      )
+                      raise ValueError(f"Encrypted ZIP entry: {item.filename}")
+              z.extractall(tmp)
 
-              destination.mkdir(exist_ok=True)
-              z.extractall(destination)
+          entries = list(tmp.iterdir())
+          root = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp
+          if not (root / "docugate" / "app.py").exists():
+              raise ValueError("This does not look like a DocuGate project zip")
 
-          print(f"Extracted files into {destination}")
+          # replace the project's own folders so files removed in the new version disappear
+          for name in ("docugate", "tests", "tools", "packaging", "docs"):
+              shutil.rmtree(name, ignore_errors=True)
+          for item in root.iterdir():
+              if item.name in (".git", ".github"):
+                  continue
+              if item.is_dir():
+                  shutil.copytree(item, item.name, dirs_exist_ok=True)
+              else:
+                  shutil.copy2(item, item.name)
+          print("Project files updated from", archive)
           PY
 
-      - name: Commit extracted files
+      - name: Commit the update
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add DocuGate_core_v0.1/
-
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          rm -f "$ZIP_NAME"
+          git add -A
           if ! git diff --cached --quiet; then
-            git commit -m "Extract DocuGate core v0.1 archive"
+            git commit -m "Update DocuGate from $ZIP_NAME"
             git push
           else
-            echo "No new changes to commit."
+            echo "No changes to commit."
           fi
